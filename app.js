@@ -1,9 +1,10 @@
-/* Word Puzzle — v1.1 (adds general knowledge and trivia decks)
+/* Word Puzzle — v1.2 (gas and excavation decks, type-the-answer, daily reminder)
    Static app: no accounts, no keys. Progress lives in localStorage on this phone.
    Card decks come from data/*.js (window.DECKS). */
 'use strict';
 
-const APP_VERSION = '1.1';
+const APP_VERSION = '1.2';
+const APP_URL = 'https://hoppb6-ai.github.io/word-puzzle/';
 const STORE_KEY = 'wordpuzzle.v1';
 const INTERVALS = [0, 1, 3, 7, 14, 30, 60]; // days per Leitner box
 const MASTER_BOX = 4;                        // box 4 = holding at a 14-day gap
@@ -38,13 +39,21 @@ function toast(msg) { const t = document.createElement('div'); t.className = 'to
 
 /* ---------- state ---------- */
 function freshState() {
-  return { v: 1, srs: {}, saved: [], log: {}, settings: { mixSize: 10, mixTopics: ['words', 'gov', 'trades'], typeBlanks: false,
-    triviaSize: 10, triviaTopics: TRIVIA_TOPICS.slice(), triviaDecks: [] },
+  return { v: 1, srs: {}, saved: [], log: {}, settings: { mixSize: 10, mixTopics: ['words', 'gov', 'trades'], typeMode: 'off',
+    triviaSize: 10, triviaTopics: TRIVIA_TOPICS.slice(), triviaDecks: [], reminderTime: '19:00', reminderAdded: null },
     lastBackup: null, created: today() };
 }
 let state;
 try { state = JSON.parse(localStorage.getItem(STORE_KEY)) || freshState(); } catch { state = freshState(); }
-state.settings = Object.assign(freshState().settings, state.settings || {});
+// Older saves had a typeBlanks on/off switch; it became typeMode ('off' | 'blanks' | 'all').
+function mergeSettings(saved) {
+  saved = saved || {};
+  const out = Object.assign(freshState().settings, saved);
+  if (!('typeMode' in saved)) out.typeMode = saved.typeBlanks ? 'blanks' : 'off';
+  delete out.typeBlanks;
+  return out;
+}
+state.settings = mergeSettings(state.settings);
 function save() { localStorage.setItem(STORE_KEY, JSON.stringify(state)); }
 
 /* ---------- cards ---------- */
@@ -298,8 +307,9 @@ function answerCard(card, correct) {
   if (correct) S.right++; else {
     S.wrong++; S.missed.push(card);
     const cur = S.qs[S.i];
-    if (!S.requeued.has(card.id) && cur.type !== 'match') { S.requeued.add(card.id); S.qs.push(cur.type === 'flash' ? { type: 'flash', card } : makeQuestion(card)); }
+    if (!S.requeued.has(card.id) && cur.type !== 'match') { S.requeued.add(card.id); S.qs.push(cur.type === 'flash' ? { type: 'flash', card } : makeQuestion(card)); return true; }
   }
+  return false;
 }
 function renderQ() {
   const el = $('#session');
@@ -315,32 +325,43 @@ function renderQ() {
   else if (q.type === 'meaning') { label = 'Pick the meaning'; prompt = esc(c.term) + (c.pos ? ` <span class="muted small">(${esc(c.pos)})</span>` : ''); }
   else if (q.type === 'term') { label = 'Name the term'; prompt = esc(c.def); cls = 'long'; }
   else { label = 'Fill in the blank'; prompt = blankSentence(c); cls = 'long'; }
-  const typed = q.type === 'blank' && state.settings.typeBlanks;
+  const typed = isTyped(q);
+  const ph = q.type === 'blank' ? 'Type the missing word' : q.type === 'term' ? 'Type the term' : 'Type the answer';
   el.innerHTML = `${sessionHead()}<div class="sbody">
     <div class="qtype">${label} · ${esc(S.title)}</div>
     <div class="prompt ${cls}">${prompt}</div>
     ${typed
-      ? `<div class="choices"><input id="typed" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Type the missing word">
-         <button class="btn" data-act="checktyped">Check</button></div>`
+      ? `<div class="choices"><input id="typed" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="done" placeholder="${ph}">
+         <div class="btns two"><button class="btn alt" data-act="showchoices">Show choices</button><button class="btn" data-act="checktyped">Check</button></div></div>`
       : `<div class="choices">${q.choices.map((ch, k) => `<button class="choice" data-k="${k}">${esc(ch)}</button>`).join('')}</div>`}
     <div id="fb"></div></div>`;
   if (typed) { const inp = $('#typed'); inp.focus(); inp.addEventListener('keydown', e => { if (e.key === 'Enter') checkTyped(); }); }
 }
+function typedLine(ok, q) {
+  if (q.typedValue === undefined) return '';
+  if (ok && norm(q.typedValue) === norm(q.answer)) return '';
+  return `<div class="small" style="margin-bottom:4px">You typed: <strong>${esc(q.typedValue)}</strong>${ok ? ' (close enough)' : ''}</div>`;
+}
+function nextBtns(ok, q) {
+  const next = `<button class="btn" data-act="next">${S.i + 1 >= S.qs.length ? 'Finish' : 'Next'}</button>`;
+  if (ok || q.typedValue === undefined) return `<div style="margin-top:12px">${next}</div>`;
+  return `<div class="btns two" style="margin-top:12px"><button class="btn alt" data-act="override">I had it right</button>${next}</div>`;
+}
 function showFeedback(ok, q) {
   const c = q.card;
   if (c.trivia) {
-    $('#fb').innerHTML = `<div class="feedback ${ok ? 'good' : 'bad'}">
+    $('#fb').innerHTML = `<div class="feedback ${ok ? 'good' : 'bad'}">${typedLine(ok, q)}
         <strong>${ok ? 'Right.' : 'Not quite.'}</strong> The answer is <strong>${esc(c.term)}</strong>.
         ${c.hook ? `<div class="small" style="margin-top:6px">💡 ${esc(c.hook)}</div>` : ''}
-      </div><button class="btn" style="margin-top:12px" data-act="next">${S.i + 1 >= S.qs.length ? 'Finish' : 'Next'}</button>`;
+      </div>${nextBtns(ok, q)}`;
     $('#fb [data-act="next"]').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     return;
   }
   const extra = q.type === 'meaning' ? '' : `<div class="small muted">${esc(c.def)}</div>`;
-  $('#fb').innerHTML = `<div class="feedback ${ok ? 'good' : 'bad'}">
+  $('#fb').innerHTML = `<div class="feedback ${ok ? 'good' : 'bad'}">${typedLine(ok, q)}
       <strong>${ok ? 'Right.' : 'Not quite.'}</strong> <strong>${esc(c.term)}</strong>${q.type === 'meaning' ? ': ' + esc(c.def) : ''}
       ${extra}${c.hook ? `<div class="small" style="margin-top:6px">💡 ${esc(c.hook)}</div>` : ''}
-    </div><button class="btn" style="margin-top:12px" data-act="next">${S.i + 1 >= S.qs.length ? 'Finish' : 'Next'}</button>`;
+    </div>${nextBtns(ok, q)}`;
   $('#fb [data-act="next"]').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 }
 function choose(k) {
@@ -354,14 +375,68 @@ function choose(k) {
   answerCard(q.card, ok);
   showFeedback(ok, q);
 }
-const norm = s => s.toLowerCase().replace(/[^a-z0-9 ]/g, '').replace(/\s+/g, ' ').trim();
+/* ---------- typed answers ---------- */
+const norm = s => String(s).toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '')
+  .replace(/&/g, ' and ').replace(/(\d),(?=\d{3}\b)/g, '$1').replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+const dropArticle = s => s.replace(/^(the|a|an) /, '');
+const NAME_KINDS = /^(person|leader|writer|inventor|artist|explorer|president|scientist|musician|thinker|astronaut|mathematician|composer|actor|commander|chemist|firstlady|architect|director|astronomer|aviator|vp|pope|hero|figure|character)$/;
+function editDistance(a, b) {
+  if (Math.abs(a.length - b.length) > 2) return 9;
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return prev[b.length];
+}
+// Forgiving check: case, accents, punctuation, a leading "the", small typos on longer words.
+// Numbers and years must be exact. For people, the last name alone counts.
+function answerMatches(typed, card, answer) {
+  const t = dropArticle(norm(typed)); if (!t) return false;
+  const alts = new Set([answer, answer.replace(/\s*\([^)]*\)\s*/g, ' ')].map(a => dropArticle(norm(a))).filter(Boolean));
+  if (card.trivia && NAME_KINDS.test(card.kind || '')) for (const a of [...alts]) { const w = a.split(' '); if (w.length > 1 && w[w.length - 1].length >= 4) alts.add(w[w.length - 1]); }
+  for (const a of alts) {
+    if (t === a || t.replace(/ /g, '') === a.replace(/ /g, '')) return true;
+    if (/\d/.test(a)) continue;
+    const allowed = a.length >= 9 ? 2 : a.length >= 5 ? 1 : 0;
+    if (allowed && editDistance(t, a) <= allowed) return true;
+  }
+  return false;
+}
+function canType(q) {
+  if (q.type === 'blank' || q.type === 'term') return true;
+  if (q.type !== 'ask') return false;
+  const a = q.answer;
+  return a.length <= 28 && a.trim().split(/\s+/).length <= 4; // long answers stay multiple choice
+}
+function isTyped(q) {
+  if (q.forceChoices || !canType(q)) return false;
+  const m = state.settings.typeMode;
+  return m === 'all' || (m === 'blanks' && q.type === 'blank');
+}
 function checkTyped() {
   const q = S.qs[S.i]; if (q.done) return;
   const v = $('#typed').value; if (!v.trim()) return;
-  q.done = true; $('#typed').disabled = true; $('[data-act="checktyped"]').remove();
-  const ok = norm(v) === norm(q.answer);
-  answerCard(q.card, ok);
+  q.done = true; q.typedValue = v.trim(); $('#typed').disabled = true;
+  document.querySelectorAll('[data-act="checktyped"],[data-act="showchoices"]').forEach(b => b.remove());
+  const ok = answerMatches(v, q.card, q.answer);
+  const t = today();
+  q.snap = { srs: state.srs[q.card.id] ? { ...state.srs[q.card.id] } : null, log: state.log[t] ? { ...state.log[t] } : null, day: t };
+  q.requeuedNow = answerCard(q.card, ok);
   showFeedback(ok, q);
+}
+// "I had it right": undo the miss and grade it as right instead.
+function overrideTyped() {
+  const q = S.qs[S.i]; if (!q.snap || q.overridden) return;
+  q.overridden = true;
+  const id = q.card.id;
+  if (q.snap.srs) state.srs[id] = q.snap.srs; else delete state.srs[id];
+  if (q.snap.log) state.log[q.snap.day] = q.snap.log; else delete state.log[q.snap.day];
+  S.wrong--; S.missed.pop();
+  if (q.requeuedNow) { S.qs.pop(); S.requeued.delete(id); }
+  grade(q.card, true); S.right++;
+  showFeedback(true, q);
 }
 function renderFlash(q) {
   const c = q.card;
@@ -436,6 +511,8 @@ $('#session').addEventListener('click', e => {
   }
   if (act === 'next') { S.i++; return renderQ(); }
   if (act === 'checktyped') return checkTyped();
+  if (act === 'override') return overrideTyped();
+  if (act === 'showchoices') { S.qs[S.i].forceChoices = true; return renderQ(); }
   if (act === 'reveal') { S.qs[S.i].shown = true; return renderFlash(S.qs[S.i]); }
   if (act === 'flash') { const ok = b.dataset.ok === '1'; answerCard(S.qs[S.i].card, ok); S.i++; return renderQ(); }
   if (b.dataset.k !== undefined) return choose(Number(b.dataset.k));
@@ -535,6 +612,7 @@ function viewToday() {
   const w = wordOfDay();
   const mixN = Math.min(state.settings.mixSize, allCards().length);
   $('#view').innerHTML = `
+    ${streakNudgeHtml(st)}
     ${backupNag() ? `<div class="card banner"><div class="spread"><div><strong>Back up your progress</strong><div class="small muted">${state.lastBackup ? `Last backup ${esc(niceDate(state.lastBackup.slice(0, 10)))}` : 'No backup yet'}. It all lives on this phone.</div></div>
       <button class="btn small" data-go="backup">Back up</button></div></div>` : ''}
     <div class="card">
@@ -856,7 +934,14 @@ function viewProgress() {
       <div class="toggle"><span>Daily mix size</span><div class="seg" id="mixsize">${[5, 10, 15, 20].map(n => `<button data-n="${n}" class="${s.mixSize === n ? 'on' : ''}">${n}</button>`).join('')}</div></div>
       <div class="toggle" style="display:block"><div>Topics in the daily mix</div><div class="seg" id="mixtopics" style="margin-top:8px">${TOPICS.map(t => `<button data-t="${t.id}" class="${s.mixTopics.includes(t.id) ? 'on' : ''}">${esc(t.name)}</button>`).join('')}</div></div>
       <div class="toggle"><span>Trivia round size</span><div class="seg" id="trivsize">${[10, 20, 30].map(n => `<button data-n="${n}" class="${s.triviaSize === n ? 'on' : ''}">${n}</button>`).join('')}</div></div>
-      <label class="toggle"><span>Type the answer on fill-in-the-blank<br><span class="small muted">Harder, and better for remembering spelling</span></span><input type="checkbox" id="typeblanks" ${s.typeBlanks ? 'checked' : ''}></label>
+      <div class="toggle" style="display:block"><div>Type the answer</div><div class="seg" id="typemode" style="margin-top:8px">${[['off', 'Off'], ['blanks', 'Blanks only'], ['all', 'Every question']].map(([v, n]) => `<button data-m="${v}" class="${s.typeMode === v ? 'on' : ''}">${n}</button>`).join('')}</div>
+        <div class="small muted" style="margin-top:6px">Typing beats picking for making it stick. Small typos and a missing "the" are forgiven, and you can tap "I had it right" if it marks you wrong. Pick-the-meaning, true or false and long answers stay multiple choice.</div></div>
+    </div>
+    <div class="card" id="reminderCard"><h2>Daily reminder</h2>
+      <p class="small muted" style="margin-top:0">Home screen web apps can't send notifications on their own, so this puts a repeating reminder in your calendar with a link back here.${s.reminderAdded ? ` You added one on ${esc(niceDate(s.reminderAdded))}.` : ''}</p>
+      <div class="toggle"><span>Remind me at</span><input type="time" id="remtime" value="${esc(s.reminderTime)}" style="width:auto"></div>
+      <div class="btns two" style="margin-top:10px"><button class="btn" id="icsbtn">Add to iPhone Calendar</button><a class="btn alt" id="gcalbtn" href="${esc(gcalLink())}" target="_blank" rel="noopener">Google Calendar</a></div>
+      <p class="small muted" style="margin-bottom:0">To change the time later, edit or delete the "Word Puzzle" event in your calendar and add a new one.</p>
     </div>
     <div class="card" id="backupCard"><h2>Backup</h2>
       <p class="small muted" style="margin-top:0">Your progress and saved words live only on this phone. A backup file lets you restore them if Safari data gets cleared or you switch phones. ${state.lastBackup ? `Last backup: ${esc(niceDate(state.lastBackup.slice(0, 10)))}.` : 'No backup yet.'}</p>
@@ -871,7 +956,10 @@ function viewProgress() {
     if (!s.mixTopics.length) s.mixTopics = [t];
     save(); render();
   };
-  $('#typeblanks').onchange = e => { s.typeBlanks = e.target.checked; save(); };
+  $('#typemode').onclick = e => { const b = e.target.closest('[data-m]'); if (!b) return; s.typeMode = b.dataset.m; save(); render(); };
+  $('#remtime').onchange = e => { if (/^\d{2}:\d{2}$/.test(e.target.value)) { s.reminderTime = e.target.value; save(); $('#gcalbtn').href = gcalLink(); } };
+  $('#icsbtn').onclick = downloadReminder;
+  $('#gcalbtn').addEventListener('click', () => { s.reminderAdded = today(); save(); });
   $('#trivsize').onclick = e => { const b = e.target.closest('[data-n]'); if (!b) return; s.triviaSize = Number(b.dataset.n); save(); render(); };
   $('#exportbtn').onclick = exportBackup;
   $('#importbtn').onclick = () => $('#importfile').click();
@@ -882,6 +970,54 @@ function viewProgress() {
     state = freshState(); save(); render();
   };
 }
+/* ---------- daily reminder (a calendar event, since iPhone web apps can't notify on their own) ---------- */
+function reminderStart() {
+  const [h, m] = state.settings.reminderTime.split(':').map(Number);
+  const d = new Date(); d.setHours(h, m, 0, 0);
+  if (d < new Date()) d.setDate(d.getDate() + 1);
+  const p = n => String(n).padStart(2, '0');
+  const stamp = x => `${x.getFullYear()}${p(x.getMonth() + 1)}${p(x.getDate())}T${p(x.getHours())}${p(x.getMinutes())}00`;
+  const end = new Date(d.getTime() + 10 * 60000);
+  return { start: stamp(d), end: stamp(end) };
+}
+const REM_TEXT = 'Keep your streak going: 5 answers counts the day. ';
+function reminderIcs() {
+  const { start, end } = reminderStart();
+  const now = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
+  return ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Word Puzzle//EN', 'CALSCALE:GREGORIAN', 'BEGIN:VEVENT',
+    `UID:word-puzzle-daily-${Date.now()}@hoppb6-ai.github.io`, `DTSTAMP:${now}`,
+    `DTSTART:${start}`, `DTEND:${end}`, 'RRULE:FREQ=DAILY', 'SUMMARY:Word Puzzle', `URL:${APP_URL}`,
+    `DESCRIPTION:${REM_TEXT}${APP_URL}`, 'TRANSP:TRANSPARENT',
+    'BEGIN:VALARM', 'ACTION:DISPLAY', 'DESCRIPTION:Word Puzzle', 'TRIGGER:PT0M', 'END:VALARM',
+    'END:VEVENT', 'END:VCALENDAR'].join('\r\n') + '\r\n';
+}
+function gcalLink() {
+  const { start, end } = reminderStart();
+  let tz = ''; try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch { }
+  const q = new URLSearchParams({ action: 'TEMPLATE', text: 'Word Puzzle', dates: `${start}/${end}`, recur: 'RRULE:FREQ=DAILY', details: REM_TEXT + APP_URL });
+  if (tz) q.set('ctz', tz);
+  return `https://calendar.google.com/calendar/render?${q}`;
+}
+function downloadReminder() {
+  const blob = new Blob([reminderIcs()], { type: 'text/calendar' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'word-puzzle-reminder.ics';
+  document.body.appendChild(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+  state.settings.reminderAdded = today(); save();
+  toast('Tap Add All when your calendar opens');
+}
+// Evening nudge on the Today screen when the streak isn't kept yet.
+function streakNudgeHtml(st) {
+  if (st.todayDone) return '';
+  const [h, m] = state.settings.reminderTime.split(':').map(Number);
+  const now = new Date();
+  if (now.getHours() * 60 + now.getMinutes() < h * 60 + m) return '';
+  const left = STREAK_MIN - st.todayN;
+  const head = st.cur ? `Keep your ${st.cur}-day streak` : 'Start a streak tonight';
+  return `<div class="card banner"><div class="spread"><div><strong>🔥 ${head}</strong><div class="small muted">${left} more answer${left === 1 ? '' : 's'} today and it counts.</div></div>
+    <button class="btn small" data-run="daily">Go</button></div></div>`;
+}
+
 async function exportBackup() {
   state.lastBackup = new Date().toISOString(); save();
   const blob = new Blob([JSON.stringify({ app: 'word-puzzle', exported: state.lastBackup, state }, null, 1)], { type: 'application/json' });
@@ -903,7 +1039,7 @@ function importBackup(file) {
       const st = data.state || data;
       if (!st || typeof st.srs !== 'object' || !Array.isArray(st.saved)) throw new Error('bad');
       if (!confirm(`Replace what's on this phone with the backup from ${data.exported ? niceDate(data.exported.slice(0, 10)) : 'that file'}? (${st.saved.length} saved words)`)) return;
-      state = Object.assign(freshState(), st); state.settings = Object.assign(freshState().settings, st.settings || {});
+      state = Object.assign(freshState(), st); state.settings = mergeSettings(st.settings);
       save(); toast('Backup restored'); render();
     } catch { toast('That file isn’t a Word Puzzle backup'); }
   };

@@ -162,3 +162,5 @@ details[open] .caret { transform: rotate(90deg); }
 .pick-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); }
 .pick-row input { width: 22px; height: 22px; flex: none; }
 .sheet .panel { max-height: 85vh; overflow-y: auto; }
+a.btn { text-decoration: none; display: flex; align-items: center; justify-content: center; }
+.toggle input[type="time"] { width: auto; height: auto; padding: 8px 10px; }
