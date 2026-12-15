@@ -1,9 +1,9 @@
-/* Word Puzzle — v1.2 (gas and excavation decks, type-the-answer, daily reminder)
+/* Word Puzzle — v1.3 (adds crosswords built from the decks)
    Static app: no accounts, no keys. Progress lives in localStorage on this phone.
    Card decks come from data/*.js (window.DECKS). */
 'use strict';
 
-const APP_VERSION = '1.2';
+const APP_VERSION = '1.3';
 const APP_URL = 'https://hoppb6-ai.github.io/word-puzzle/';
 const STORE_KEY = 'wordpuzzle.v1';
 const INTERVALS = [0, 1, 3, 7, 14, 30, 60]; // days per Leitner box
@@ -40,7 +40,7 @@ function toast(msg) { const t = document.createElement('div'); t.className = 'to
 /* ---------- state ---------- */
 function freshState() {
   return { v: 1, srs: {}, saved: [], log: {}, settings: { mixSize: 10, mixTopics: ['words', 'gov', 'trades'], typeMode: 'off',
-    triviaSize: 10, triviaTopics: TRIVIA_TOPICS.slice(), triviaDecks: [], reminderTime: '19:00', reminderAdded: null },
+    triviaSize: 10, triviaTopics: TRIVIA_TOPICS.slice(), triviaDecks: [], reminderTime: '19:00', reminderAdded: null, xwTopic: 'mix', xwSize: 11 },
     lastBackup: null, created: today() };
 }
 let state;
@@ -624,6 +624,7 @@ function viewToday() {
       <div class="spread"><div><h2>Review due</h2><div class="muted small">${due ? `${due} card${due === 1 ? '' : 's'} ready to review` : 'Nothing due right now'}</div></div>
       <button class="btn small ${due ? '' : 'alt'}" data-run="review" ${due ? '' : 'disabled'}>Review</button></div>
     </div>
+    ${crosswordCardHtml()}
     ${triviaCardHtml()}
     ${w ? `<div class="card"><div class="qtype">Word of the day</div><h2>${esc(w.term)}</h2>
       <div class="def">${esc(w.def)}${w.ex ? `<div class="ex">${esc(w.ex)}</div>` : ''}</div>${w.hook ? `<div class="small">💡 ${esc(w.hook)}</div>` : ''}
@@ -785,6 +786,10 @@ $('#view').addEventListener('click', e => {
   if (b.dataset.ttopic) return runTrivia({ topic: b.dataset.ttopic });
   if (b.dataset.tplay) return runTrivia({ topic: b.dataset.tplay });
   if (b.dataset.go === 'pickcats') return openCategorySheet();
+  if (b.dataset.xw === 'resume') return openCrossword();
+  if (b.dataset.xw === 'new') return newCrossword();
+  if (b.dataset.xwt) { state.settings.xwTopic = b.dataset.xwt; save(); return render(); }
+  if (b.dataset.xws) { state.settings.xwSize = Number(b.dataset.xws); save(); return render(); }
   if (b.dataset.deck) return runDeck(b.dataset.deck, b.dataset.mode);
   if (b.dataset.go === 'lookup') return goLookup($('#quickq')?.value || '');
   if (b.dataset.go === 'backup') { tab = 'progress'; render(); setTimeout(() => $('#backupCard')?.scrollIntoView({ behavior: 'smooth' }), 50); return; }
@@ -1044,6 +1049,289 @@ function importBackup(file) {
     } catch { toast('That file isn’t a Word Puzzle backup'); }
   };
   r.readAsText(file);
+}
+
+/* ---------- crossword ---------- */
+// Built from deck cards: the answer goes in the grid, the meaning (or trivia question) is the clue.
+const XW_TOPICS = [['mix', 'Mix'], ['words', 'Words'], ['gov', 'Government'], ['trades', 'Trades'], ['trivia', 'Trivia'], ['mine', 'My words']];
+const XW_SIZES = [[9, 'Small 9×9'], [11, 'Large 11×11']];
+const xwTopicName = id => (XW_TOPICS.find(t => t[0] === id) || [, 'Mix'])[1];
+const xwUpper = s => String(s).normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase();
+function xwCandidates(topic, size) {
+  let cards;
+  if (topic === 'mine') cards = mineCards();
+  else if (topic === 'trivia') cards = TRIVIA.filter(c => !/^(number|year|numeral)$/.test(c.kind || ''));
+  else if (topic === 'mix') cards = WORDCARDS.concat(mineCards());
+  else cards = WORDCARDS.filter(c => c.topic === topic);
+  const out = [], seen = new Set();
+  for (const c of cards) {
+    const raw = xwUpper(c.term).trim();
+    if (!/^[A-Z][A-Z '’.\-]*$/.test(raw)) continue;
+    const parts = raw.replace(/['’.]/g, '').split(/[\s-]+/).filter(Boolean);
+    const ans = parts.join('');
+    if (parts.length > 3 || ans.length < 3 || ans.length > size || seen.has(ans)) continue;
+    if (!c.def) continue;
+    const nclue = norm(c.def);
+    if (parts.some(p => p.length >= 4 ? nclue.replace(/ /g, '').includes(p.toLowerCase()) : new RegExp(`\\b${p.toLowerCase()}\\b`).test(nclue))) continue; // clue gives it away
+    seen.add(ans);
+    out.push({ id: c.id, ans, clue: c.def + (parts.length > 1 ? ` (${parts.map(p => p.length).join(', ')})` : '') });
+  }
+  return out;
+}
+function xwFits(g, used, w, r, c, dir, n) {
+  const dr = dir === 'd' ? 1 : 0, dc = dir === 'a' ? 1 : 0, L = w.length;
+  const er = r + dr * (L - 1), ec = c + dc * (L - 1);
+  if (r < 0 || c < 0 || er >= n || ec >= n) return -1;
+  const inb = (y, x) => y >= 0 && x >= 0 && y < n && x < n;
+  if (inb(r - dr, c - dc) && g[r - dr][c - dc]) return -1;
+  if (inb(er + dr, ec + dc) && g[er + dr][ec + dc]) return -1;
+  let x = 0;
+  for (let i = 0; i < L; i++) {
+    const y = r + dr * i, z = c + dc * i, ch = g[y][z];
+    if (ch) {
+      if (ch !== w[i] || used[y][z][dir]) return -1;
+      x++;
+    } else if ((inb(y + dc, z + dr) && g[y + dc][z + dr]) || (inb(y - dc, z - dr) && g[y - dc][z - dr])) return -1;
+  }
+  return x;
+}
+function xwPut(g, used, w, r, c, dir) {
+  const dr = dir === 'd' ? 1 : 0, dc = dir === 'a' ? 1 : 0;
+  for (let i = 0; i < w.length; i++) { g[r + dr * i][c + dc * i] = w[i]; used[r + dr * i][c + dc * i][dir] = true; }
+}
+function xwBuild(cands, n) {
+  const maxWords = n <= 9 ? 16 : 24;
+  const due = shuffle(cands.filter(w => isDue(w.id))), fresh = shuffle(cands.filter(w => isNew(w.id))), rest = shuffle(cands.filter(w => !isDue(w.id) && !isNew(w.id)));
+  const base = due.concat(fresh, rest);
+  let best = null; const t0 = Date.now();
+  for (let attempt = 0; attempt < 30 && (attempt < 4 || Date.now() - t0 < 600); attempt++) {
+    const pool = (attempt ? shuffle(base.slice(0, 500)) : base.slice(0, 500)).slice(0, 350)
+      .map(w => ({ w, k: w.ans.length + Math.random() * 6 })).sort((a, b) => b.k - a.k).map(x => x.w);
+    const g = Array.from({ length: n }, () => Array(n).fill(''));
+    const used = Array.from({ length: n }, () => Array.from({ length: n }, () => ({})));
+    const placed = [], have = new Set();
+    const first = pool.find(w => w.ans.length >= Math.min(n - 2, 7)) || pool[0];
+    if (!first) return null;
+    const r0 = Math.floor(n / 2) - (attempt % 2 ? 1 : 0), c0 = Math.floor((n - first.ans.length) / 2);
+    xwPut(g, used, first.ans, r0, c0, 'a'); placed.push({ ...first, r: r0, c: c0, dir: 'a' }); have.add(first.ans);
+    for (let pass = 0; pass < 3 && placed.length < maxWords; pass++) {
+      for (const w of pool) {
+        if (placed.length >= maxWords) break;
+        if (have.has(w.ans)) continue;
+        const spots = [];
+        for (let y = 0; y < n; y++) for (let z = 0; z < n; z++) {
+          const ch = g[y][z]; if (!ch) continue;
+          for (let i = 0; i < w.ans.length; i++) {
+            if (w.ans[i] !== ch) continue;
+            for (const [dir, r, c] of [['a', y, z - i], ['d', y - i, z]]) {
+              const x = xwFits(g, used, w.ans, r, c, dir, n);
+              if (x > 0 && x < w.ans.length) spots.push({ r, c, dir, x });
+            }
+          }
+        }
+        if (!spots.length) continue;
+        const top = Math.max(...spots.map(s => s.x));
+        const s = pick(spots.filter(s => s.x === top));
+        xwPut(g, used, w.ans, s.r, s.c, s.dir); placed.push({ ...w, r: s.r, c: s.c, dir: s.dir }); have.add(w.ans);
+      }
+    }
+    const filled = g.flat().filter(Boolean).length;
+    const score = placed.length * 12 + filled;
+    if (!best || score > best.score) best = { score, placed };
+  }
+  return best;
+}
+function xwNumber(words) {
+  const starts = [...new Set(words.map(w => w.r * 100 + w.c))].sort((a, b) => a - b);
+  for (const w of words) w.num = starts.indexOf(w.r * 100 + w.c) + 1;
+  return words.sort((a, b) => a.num - b.num || (a.dir === 'a' ? -1 : 1));
+}
+async function newCrossword() {
+  const s = state.settings, topic = s.xwTopic, n = s.xwSize;
+  const cur = state.xword;
+  if (cur && !cur.done && Object.keys(cur.fill).length && !confirm('Start a new crossword? The one in progress will be cleared.')) return;
+  if (topic === 'trivia' || topic === 'mix') await waitTrivia();
+  if (topic === 'trivia' && !triviaLoaded()) return toast('Trivia didn’t load. Check your connection and try again.');
+  const cands = xwCandidates(topic, n);
+  if (cands.length < 8) return toast(topic === 'mine' ? 'Save a few more words first (8 or more that fit)' : 'Not enough words in that topic');
+  const built = xwBuild(cands, n);
+  if (!built || built.placed.length < 5) return toast('Couldn’t fit a puzzle. Try again or pick another topic.');
+  state.xword = { v: 1, topic, size: n, made: today(), words: xwNumber(built.placed.map(w => ({ id: w.id, ans: w.ans, clue: w.clue, r: w.r, c: w.c, dir: w.dir }))), fill: {}, revealed: [], done: false };
+  save();
+  openCrossword();
+}
+/* --- solving screen --- */
+let XW = null; // { cells, cur: [r,c], dir, bad:Set }
+function xwCells(p) {
+  const cells = Array.from({ length: p.size }, () => Array(p.size).fill(null));
+  p.words.forEach((w, i) => {
+    const dr = w.dir === 'd' ? 1 : 0, dc = w.dir === 'a' ? 1 : 0;
+    for (let k = 0; k < w.ans.length; k++) {
+      const y = w.r + dr * k, z = w.c + dc * k;
+      const cell = cells[y][z] || (cells[y][z] = { ch: w.ans[k] });
+      cell[w.dir] = i;
+    }
+  });
+  return cells;
+}
+const xwKey = (r, c) => `${r},${c}`;
+function xwWordAt(r, c, dir) { const cell = XW.cells[r]?.[c]; return cell ? (cell[dir] ?? cell[dir === 'a' ? 'd' : 'a']) : undefined; }
+function xwWordCells(i) { const w = state.xword.words[i], dr = w.dir === 'd' ? 1 : 0, dc = w.dir === 'a' ? 1 : 0; return Array.from({ length: w.ans.length }, (_, k) => [w.r + dr * k, w.c + dc * k]); }
+function xwLocked(r, c) { const cell = XW.cells[r][c]; return [cell.a, cell.d].some(i => i !== undefined && state.xword.revealed.includes(i)); }
+function openCrossword() {
+  const p = state.xword; if (!p) return;
+  let el = $('#xw');
+  if (!el) { el = document.createElement('section'); el.id = 'xw'; el.className = 'session xw'; el.setAttribute('role', 'dialog'); document.body.appendChild(el); el.addEventListener('click', xwClick); }
+  el.classList.remove('hidden'); document.body.style.overflow = 'hidden';
+  const w0 = p.words.find((w, i) => xwWordCells(i).some(([r, c]) => !p.fill[xwKey(r, c)])) || p.words[0];
+  XW = { cells: xwCells(p), cur: [w0.r, w0.c], dir: w0.dir, bad: new Set() };
+  const firstEmpty = xwWordCells(p.words.indexOf(w0)).find(([r, c]) => !p.fill[xwKey(r, c)]);
+  if (firstEmpty) XW.cur = firstEmpty;
+  xwRender();
+}
+function closeCrossword() { const el = $('#xw'); if (el) { el.classList.add('hidden'); el.innerHTML = ''; } XW = null; document.body.style.overflow = ''; render(); }
+const XW_ROWS = ['QWERTYUIOP', 'ASDFGHJKL', 'ZXCVBNM'];
+function xwRender() {
+  const p = state.xword, el = $('#xw'); if (!p || !XW) return;
+  if (p.done) return xwRenderDone();
+  const wi = xwWordAt(XW.cur[0], XW.cur[1], XW.dir); const w = p.words[wi]; XW.dir = w.dir;
+  const hl = new Set(xwWordCells(wi).map(([r, c]) => xwKey(r, c)));
+  const nums = {}; for (const x of p.words) nums[xwKey(x.r, x.c)] = x.num;
+  let grid = '';
+  for (let r = 0; r < p.size; r++) for (let c = 0; c < p.size; c++) {
+    const cell = XW.cells[r][c], k = xwKey(r, c);
+    if (!cell) { grid += '<div class="xc blk"></div>'; continue; }
+    const cls = ['xc', hl.has(k) ? 'hl' : '', XW.cur[0] === r && XW.cur[1] === c ? 'cur' : '', XW.bad.has(k) ? 'bad' : '', xwLocked(r, c) ? 'rev' : ''].join(' ');
+    grid += `<div class="${cls}" data-r="${r}" data-c="${c}">${nums[k] ? `<span class="xn">${nums[k]}</span>` : ''}<span class="xl">${esc(p.fill[k] || '')}</span></div>`;
+  }
+  const done = p.words.filter((x, i) => xwWordCells(i).every(([r, c]) => p.fill[xwKey(r, c)])).length;
+  el.innerHTML = `<div class="shead"><button class="x" data-xa="close" aria-label="Close">✕</button>
+      <div class="xtitle"><strong>Crossword</strong> <span class="small muted">${esc(xwTopicName(p.topic))} · ${done}/${p.words.length} words</span></div>
+      <button class="btn small alt" data-xa="list">Clues</button></div>
+    <div class="xgrid" style="--n:${p.size}">${grid}</div>
+    <div class="xclue"><button class="xarrow" data-xa="prev" aria-label="Previous clue">‹</button>
+      <div class="xcluetext"><span class="xcn">${w.num} ${w.dir === 'a' ? 'Across' : 'Down'}</span> ${esc(w.clue)}</div>
+      <button class="xarrow" data-xa="next" aria-label="Next clue">›</button></div>
+    <div class="xtools"><button data-xa="checkl">Check letter</button><button data-xa="checkw">Check word</button><button data-xa="reveal">Reveal word</button></div>
+    <div class="xkeys">${XW_ROWS.map((row, i) => `<div class="xkrow">${[...row].map(ch => `<button data-xk="${ch}">${ch}</button>`).join('')}${i === 2 ? '<button class="wide" data-xk="DEL" aria-label="Delete">⌫</button>' : ''}</div>`).join('')}</div>`;
+}
+function xwStep(delta) { // move within the current word
+  const cells = xwWordCells(xwWordAt(XW.cur[0], XW.cur[1], XW.dir));
+  const idx = cells.findIndex(([r, c]) => r === XW.cur[0] && c === XW.cur[1]);
+  const nx = cells[idx + delta]; if (nx) { XW.cur = nx; return true; } return false;
+}
+function xwGoWord(delta) {
+  const p = state.xword, wi = xwWordAt(XW.cur[0], XW.cur[1], XW.dir);
+  const order = p.words.map((w, i) => i).sort((a, b) => (p.words[a].dir === p.words[b].dir ? 0 : p.words[a].dir === 'a' ? -1 : 1) || p.words[a].num - p.words[b].num);
+  const next = order[(order.indexOf(wi) + delta + order.length) % order.length];
+  const w = p.words[next]; XW.dir = w.dir;
+  XW.cur = xwWordCells(next).find(([r, c]) => !p.fill[xwKey(r, c)]) || [w.r, w.c];
+}
+function xwType(ch) {
+  const p = state.xword, [r, c] = XW.cur, k = xwKey(r, c);
+  if (ch === 'DEL') {
+    if (p.fill[k] && !xwLocked(r, c)) { delete p.fill[k]; XW.bad.delete(k); }
+    else if (xwStep(-1)) { const k2 = xwKey(...XW.cur); if (!xwLocked(...XW.cur)) { delete p.fill[k2]; XW.bad.delete(k2); } }
+    save(); return xwRender();
+  }
+  if (!xwLocked(r, c)) { p.fill[k] = ch; XW.bad.delete(k); }
+  if (!xwStep(1)) { const wi = xwWordAt(r, c, XW.dir); if (xwWordCells(wi).every(([y, z]) => p.fill[xwKey(y, z)])) xwGoWord(1); }
+  save(); xwCheckSolved(); xwRender();
+}
+function xwCheckSolved() {
+  const p = state.xword;
+  const all = []; for (let r = 0; r < p.size; r++) for (let c = 0; c < p.size; c++) if (XW.cells[r][c]) all.push([r, c]);
+  if (!all.every(([r, c]) => p.fill[xwKey(r, c)])) { XW.warned = false; return; }
+  if (all.every(([r, c]) => p.fill[xwKey(r, c)] === XW.cells[r][c].ch)) {
+    p.done = true; p.solved = today();
+    p.words.forEach((w, i) => grade({ id: w.id }, !p.revealed.includes(i))); // each word counts as a review answer
+    state.xstats = state.xstats || { solved: 0 }; state.xstats.solved++;
+    save();
+  } else if (!XW.warned) { XW.warned = true; toast('All filled, but something’s off. Try Check word.'); }
+}
+function xwRenderDone() {
+  const p = state.xword, rev = p.revealed.length, n = p.words.length, st = streakInfo();
+  $('#xw').innerHTML = `<div class="shead"><button class="x" data-xa="close" aria-label="Close">✕</button><div class="xtitle"><strong>Crossword</strong></div></div>
+    <div class="sbody"><div class="card" style="text-align:center"><div class="big-num">🎉</div><h2>Solved</h2>
+      <p>${n - rev} of ${n} words on your own${rev ? `, ${rev} revealed` : ''}. Each word counted as a review answer.</p>
+      <p class="small muted">${st.todayDone ? `🔥 Streak: ${st.cur} day${st.cur === 1 ? '' : 's'}` : `${STREAK_MIN - st.todayN} more answers today to keep your streak`}</p></div>
+      <div class="card"><h2>Answers</h2>${p.words.map((w, i) => `<div class="def"><strong>${w.num} ${w.dir === 'a' ? 'Across' : 'Down'}: ${esc(w.ans)}</strong>${p.revealed.includes(i) ? ' <span class="tag due">revealed</span>' : ''}<div class="small muted">${esc(w.clue)}</div></div>`).join('')}</div>
+      <div class="btns two"><button class="btn alt" data-xa="close">Done</button><button class="btn" data-xa="again">New crossword</button></div></div>`;
+}
+function xwClueList() {
+  const p = state.xword, sheet = $('#sheet');
+  const sec = dir => p.words.map((w, i) => [w, i]).filter(([w]) => w.dir === dir).map(([w, i]) => {
+    const full = xwWordCells(i).every(([r, c]) => p.fill[xwKey(r, c)]);
+    return `<button class="xlist ${full ? 'muted' : ''}" data-xj="${i}"><strong>${w.num}</strong> ${esc(w.clue)}</button>`;
+  }).join('');
+  sheet.innerHTML = `<div class="panel"><div class="spread"><h2 style="margin:0">Clues</h2><button class="x btn small alt" data-close>✕</button></div>
+    <h3>Across</h3>${sec('a')}<h3>Down</h3>${sec('d')}</div>`;
+  sheet.classList.remove('hidden');
+  sheet.onclick = e => {
+    if (e.target === sheet || e.target.closest('[data-close]')) { sheet.classList.add('hidden'); return; }
+    const j = e.target.closest('[data-xj]'); if (!j) return;
+    const i = Number(j.dataset.xj), w = p.words[i]; XW.dir = w.dir;
+    XW.cur = xwWordCells(i).find(([r, c]) => !p.fill[xwKey(r, c)]) || [w.r, w.c];
+    sheet.classList.add('hidden'); xwRender();
+  };
+}
+function xwClick(e) {
+  if (!XW) return;
+  const cellEl = e.target.closest('.xc[data-r]');
+  if (cellEl) {
+    const r = Number(cellEl.dataset.r), c = Number(cellEl.dataset.c);
+    if (XW.cur[0] === r && XW.cur[1] === c) { const other = XW.dir === 'a' ? 'd' : 'a'; if (XW.cells[r][c][other] !== undefined) XW.dir = other; }
+    else { XW.cur = [r, c]; if (XW.cells[r][c][XW.dir] === undefined) XW.dir = XW.dir === 'a' ? 'd' : 'a'; }
+    return xwRender();
+  }
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.dataset.xk) return xwType(b.dataset.xk);
+  const p = state.xword, act = b.dataset.xa;
+  if (act === 'close') return closeCrossword();
+  if (act === 'again') { closeCrossword(); return newCrossword(); }
+  if (act === 'list') return xwClueList();
+  if (act === 'prev' || act === 'next') { xwGoWord(act === 'next' ? 1 : -1); return xwRender(); }
+  const wi = xwWordAt(XW.cur[0], XW.cur[1], XW.dir);
+  if (act === 'checkl') {
+    const [r, c] = XW.cur, k = xwKey(r, c), v = p.fill[k];
+    if (!v) return toast('Type a letter first');
+    if (v === XW.cells[r][c].ch) toast('That letter is right'); else XW.bad.add(k);
+    return xwRender();
+  }
+  if (act === 'checkw') {
+    let wrong = 0, empty = 0;
+    for (const [r, c] of xwWordCells(wi)) { const k = xwKey(r, c), v = p.fill[k]; if (!v) empty++; else if (v !== XW.cells[r][c].ch) { XW.bad.add(k); wrong++; } }
+    toast(wrong ? `${wrong} letter${wrong === 1 ? '' : 's'} wrong` : empty ? 'Right so far' : 'Word is right');
+    return xwRender();
+  }
+  if (act === 'reveal') {
+    for (const [r, c] of xwWordCells(wi)) { const k = xwKey(r, c); p.fill[k] = XW.cells[r][c].ch; XW.bad.delete(k); }
+    if (!p.revealed.includes(wi)) p.revealed.push(wi);
+    save(); xwCheckSolved(); return xwRender();
+  }
+}
+document.addEventListener('keydown', e => {
+  if (!XW || $('#xw')?.classList.contains('hidden') || state.xword?.done || !$('#sheet').classList.contains('hidden')) return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (/^[a-z]$/i.test(e.key)) { e.preventDefault(); return xwType(e.key.toUpperCase()); }
+  if (e.key === 'Backspace') { e.preventDefault(); return xwType('DEL'); }
+  const mv = { ArrowRight: [0, 1, 'a'], ArrowLeft: [0, -1, 'a'], ArrowDown: [1, 0, 'd'], ArrowUp: [-1, 0, 'd'] }[e.key];
+  if (mv) {
+    e.preventDefault(); const r = XW.cur[0] + mv[0], c = XW.cur[1] + mv[1];
+    if (XW.cells[r]?.[c]) { XW.cur = [r, c]; if (XW.cells[r][c][mv[2]] !== undefined) XW.dir = mv[2]; }
+    xwRender();
+  }
+});
+function crosswordCardHtml() {
+  const s = state.settings, p = state.xword;
+  const going = p && !p.done;
+  const filled = going ? p.words.filter((w, i) => xwWordCells(i).every(([r, c]) => p.fill[xwKey(r, c)])).length : 0;
+  return `<div class="card"><h2>Crossword</h2>
+    <div class="muted small">Answers come from your decks; clues are the meanings (or the trivia question).${state.xstats?.solved ? ` ${state.xstats.solved} solved so far.` : ''}</div>
+    ${going ? `<button class="btn" style="margin-top:12px" data-xw="resume">Continue ${esc(xwTopicName(p.topic))} crossword (${filled}/${p.words.length} words)</button>` : ''}
+    <div class="seg" style="margin-top:12px">${XW_TOPICS.map(([id, n]) => `<button data-xwt="${id}" class="${s.xwTopic === id ? 'on' : ''}">${n}</button>`).join('')}</div>
+    <div class="seg" style="margin-top:8px">${XW_SIZES.map(([n, label]) => `<button data-xws="${n}" class="${s.xwSize === n ? 'on' : ''}">${label}</button>`).join('')}</div>
+    <button class="btn ${going ? 'alt' : ''}" style="margin-top:12px" data-xw="new">New crossword</button></div>`;
 }
 
 /* ---------- start ---------- */

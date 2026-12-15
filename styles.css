@@ -164,3 +164,32 @@ details[open] .caret { transform: rotate(90deg); }
 .sheet .panel { max-height: 85vh; overflow-y: auto; }
 a.btn { text-decoration: none; display: flex; align-items: center; justify-content: center; }
 .toggle input[type="time"] { width: auto; height: auto; padding: 8px 10px; }
+
+/* Crossword */
+.xw .shead { margin-bottom: 8px; }
+.xtitle { flex: 1; min-width: 0; }
+.xgrid { display: grid; grid-template-columns: repeat(var(--n), 1fr); grid-template-rows: repeat(var(--n), 1fr); gap: 1px; background: var(--ink); border: 2px solid var(--ink);
+  width: min(100%, 560px, calc(100vh - 340px - env(safe-area-inset-top) - env(safe-area-inset-bottom))); width: min(100%, 560px, calc(100dvh - 340px - env(safe-area-inset-top) - env(safe-area-inset-bottom))); aspect-ratio: 1; margin: 0 auto; flex: none; }
+.xc { position: relative; background: var(--card); display: flex; align-items: center; justify-content: center; cursor: pointer;
+  touch-action: manipulation; -webkit-user-select: none; user-select: none; }
+.xc.blk { background: var(--ink); cursor: default; }
+.xc.hl { background: rgba(127,160,200,.25); background: color-mix(in srgb, var(--accent) 18%, var(--card)); }
+.xc.cur { background: rgba(199,120,42,.45); background: color-mix(in srgb, var(--accent-2) 45%, var(--card)); }
+.xc.bad .xl { color: var(--bad); text-decoration: line-through; }
+.xc.rev .xl { color: var(--accent); }
+.xn { position: absolute; top: 1px; left: 2px; font-size: clamp(7px, 1.9vw, 11px); line-height: 1; color: var(--muted); }
+.xl { font-weight: 700; font-size: clamp(14px, 4.6vw, 24px); line-height: 1; }
+.xclue { display: flex; align-items: center; gap: 6px; background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+  margin: 10px auto 0; padding: 6px; width: 100%; max-width: 640px; min-height: 58px; }
+.xcluetext { flex: 1; font-size: .95rem; line-height: 1.3; max-height: 4em; overflow-y: auto; }
+.xcn { font-weight: 700; color: var(--accent); margin-right: 4px; white-space: nowrap; }
+.xarrow { border: 0; background: var(--soft); border-radius: 10px; width: 38px; align-self: stretch; font-size: 1.4rem; flex: none; color: var(--ink); }
+.xtools { display: flex; gap: 6px; margin: 8px auto 0; width: 100%; max-width: 640px; }
+.xtools button { flex: 1; border: 1px solid var(--line); background: var(--card); color: var(--ink); border-radius: 10px; padding: 8px 4px; font-size: .82rem; }
+.xkeys { margin: 8px auto 0; width: 100%; max-width: 640px; }
+.xkrow { display: flex; justify-content: center; gap: 4px; margin-top: 5px; }
+.xkrow button { flex: 1; max-width: 42px; height: 44px; border: 0; border-radius: 7px; background: var(--soft); color: var(--ink);
+  font-weight: 600; font-size: 1.05rem; touch-action: manipulation; padding: 0; }
+.xkrow button.wide { max-width: 64px; flex: 1.5; }
+.xlist { display: block; width: 100%; text-align: left; border: 0; border-top: 1px solid var(--line); background: none; color: var(--ink); padding: 10px 2px; font-size: .95rem; }
+.xlist.muted { color: var(--muted); }
