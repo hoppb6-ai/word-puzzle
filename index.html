@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1f3b57">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Word Puzzle">
+<title>Word Puzzle</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="topbar">
+  <h1 id="viewTitle">Today</h1>
+  <div id="streakChip" class="chip" aria-label="Streak"></div>
+</header>
+
+<main id="view"></main>
+
+<nav class="tabbar" id="tabbar">
+  <button data-tab="today" class="on"><span class="ti">☀︎</span>Today</button>
+  <button data-tab="lookup"><span class="ti">⌕</span>Look up</button>
+  <button data-tab="topics"><span class="ti">▦</span>Topics</button>
+  <button data-tab="mine"><span class="ti">★</span>My words</button>
+  <button data-tab="progress"><span class="ti">↗</span>Progress</button>
+</nav>
+
+<section id="session" class="session hidden" aria-modal="true" role="dialog"></section>
+<section id="sheet" class="sheet hidden" role="dialog" aria-modal="true"></section>
+
+<script src="data/words.js"></script>
+<script src="data/gov.js"></script>
+<script src="data/trades.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

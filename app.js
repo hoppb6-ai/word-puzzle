@@ -1,0 +1,675 @@
+/* Word Puzzle — v1
+   Static app: no accounts, no keys. Progress lives in localStorage on this phone.
+   Card decks come from data/*.js (window.DECKS). */
+'use strict';
+
+const APP_VERSION = '1.0';
+const STORE_KEY = 'wordpuzzle.v1';
+const INTERVALS = [0, 1, 3, 7, 14, 30, 60]; // days per Leitner box
+const MASTER_BOX = 4;                        // box 4 = holding at a 14-day gap
+const STREAK_MIN = 5;                        // answers needed for a day to count
+const TOPICS = [
+  { id: 'words', name: 'Words & Phrases' },
+  { id: 'gov', name: 'US Government' },
+  { id: 'trades', name: 'Trades' },
+];
+const TAG_NAMES = { words: 'Words', gov: 'Government', trades: 'Trades', other: 'Other' };
+
+/* ---------- helpers ---------- */
+const $ = (s, el = document) => el.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const slug = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+const shuffle = a => { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+const pick = a => a[Math.floor(Math.random() * a.length)];
+function today(d = new Date()) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+function addDays(day, n) { const [y, m, d] = day.split('-').map(Number); return today(new Date(y, m - 1, d + n)); }
+function daysBetween(a, b) { const p = s => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); }; return Math.round((p(b) - p(a)) / 864e5); }
+function niceDate(day) { const [y, m, d] = day.split('-').map(Number); return new Date(y, m - 1, d).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }); }
+function toast(msg) { const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg; document.body.appendChild(t); setTimeout(() => t.remove(), 2200); }
+
+/* ---------- state ---------- */
+function freshState() {
+  return { v: 1, srs: {}, saved: [], log: {}, settings: { mixSize: 10, mixTopics: ['words', 'gov', 'trades'], typeBlanks: false },
+    lastBackup: null, created: today() };
+}
+let state;
+try { state = JSON.parse(localStorage.getItem(STORE_KEY)) || freshState(); } catch { state = freshState(); }
+state.settings = Object.assign(freshState().settings, state.settings || {});
+function save() { localStorage.setItem(STORE_KEY, JSON.stringify(state)); }
+
+/* ---------- cards ---------- */
+const DECKS = (window.DECKS || []).map(d => ({
+  ...d,
+  cards: d.cards.map(([term, def, ex, hook]) => ({ id: `${d.id}:${slug(term)}`, term, def, ex: ex || '', hook: hook || '', deck: d.id, topic: d.topic })),
+}));
+const MINE_DECK = { id: 'mine', topic: 'mine', name: 'My words' };
+function mineCards() {
+  return state.saved.map(w => ({ id: w.id, term: w.term, def: w.def, ex: w.ex || '', hook: w.hook || '', pos: w.pos || '', deck: 'mine', topic: 'mine', tag: w.tag }));
+}
+function deckById(id) { return id === 'mine' ? { ...MINE_DECK, cards: mineCards() } : DECKS.find(d => d.id === id); }
+function allBuiltIn() { return DECKS.flatMap(d => d.cards); }
+function allCards() { return allBuiltIn().concat(mineCards()); }
+
+/* ---------- spaced review (Leitner boxes) ---------- */
+const srs = id => state.srs[id];
+const isNew = id => !state.srs[id];
+const isDue = id => { const s = state.srs[id]; return !!s && s.due <= today(); };
+const isMastered = id => { const s = state.srs[id]; return !!s && s.box >= MASTER_BOX; };
+function grade(card, correct) {
+  const t = today();
+  const s = state.srs[card.id] || { box: 0, due: t, seen: 0, right: 0, wrong: 0 };
+  const counts = s.seen === 0 || s.due <= t; // only move up when it was new or due
+  s.seen++;
+  if (correct) {
+    s.right++;
+    if (counts) { s.box = Math.min(s.box + 1, INTERVALS.length - 1); s.due = addDays(t, INTERVALS[s.box]); }
+  } else {
+    s.wrong++; s.box = 0; s.due = t; // missed: back to the start, due again today
+  }
+  s.last = t;
+  state.srs[card.id] = s;
+  const l = state.log[t] || (state.log[t] = { n: 0, ok: 0 });
+  l.n++; if (correct) l.ok++;
+  save();
+}
+function statusTag(id) {
+  const s = srs(id);
+  if (!s) return '<span class="tag">New</span>';
+  if (s.box >= MASTER_BOX) return '<span class="tag good">Mastered</span>';
+  if (s.due <= today()) return '<span class="tag due">Due</span>';
+  return `<span class="tag">Next ${esc(niceDate(s.due))}</span>`;
+}
+
+/* ---------- streak ---------- */
+function streakInfo() {
+  const t = today();
+  const counted = d => (state.log[d]?.n || 0) >= STREAK_MIN;
+  let cur = 0, d = counted(t) ? t : addDays(t, -1);
+  while (counted(d)) { cur++; d = addDays(d, -1); }
+  const days = Object.keys(state.log).filter(counted).sort();
+  let best = 0, run = 0, prev = null;
+  for (const x of days) { run = prev && daysBetween(prev, x) === 1 ? run + 1 : 1; best = Math.max(best, run); prev = x; }
+  return { cur, best, todayN: state.log[t]?.n || 0, todayDone: counted(t) };
+}
+function renderStreakChip() { const s = streakInfo(); $('#streakChip').textContent = `🔥 ${s.cur} day${s.cur === 1 ? '' : 's'}`; }
+
+/* ---------- question building ---------- */
+function hasBlank(card) {
+  if (!card.ex) return false;
+  const re = new RegExp(`\\b${card.term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
+  return re.test(card.ex);
+}
+function blankSentence(card) {
+  const re = new RegExp(`\\b${card.term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'ig');
+  return esc(card.ex).replace(new RegExp(re.source, 'ig'), '<span class="blank">&nbsp;</span>');
+}
+function distractors(card, field, n = 3) {
+  const seen = new Set([card[field].toLowerCase(), card.term.toLowerCase()]);
+  const out = [];
+  const pools = [deckById(card.deck)?.cards || [], allCards().filter(c => c.topic === card.topic), allBuiltIn().filter(c => c.topic === (card.tag || card.topic)), allBuiltIn()];
+  for (const pool of pools) {
+    for (const c of shuffle(pool)) {
+      if (out.length >= n) return out;
+      const v = c[field]; const k = v.toLowerCase();
+      if (seen.has(k) || seen.has(c.term.toLowerCase())) continue;
+      seen.add(k); seen.add(c.term.toLowerCase()); out.push(v);
+    }
+  }
+  return out;
+}
+function makeQuestion(card, forced) {
+  const types = ['meaning', 'term'];
+  if (hasBlank(card)) types.push('blank', 'blank');
+  const type = forced && (forced !== 'blank' || hasBlank(card)) ? forced : pick(types);
+  if (type === 'meaning') return { type, card, answer: card.def, choices: shuffle([card.def, ...distractors(card, 'def')]) };
+  return { type, card, answer: card.term, choices: shuffle([card.term, ...distractors(card, 'term')]) };
+}
+function buildQuestions(cards, opts = {}) {
+  const qs = [];
+  let list = cards.slice();
+  if (opts.match && list.length >= 8) { // drop a match round into the middle
+    const m = list.splice(list.length - 5, 5);
+    const qsIndiv = list.map(c => makeQuestion(c));
+    qsIndiv.splice(Math.floor(qsIndiv.length / 2), 0, { type: 'match', cards: m });
+    return qsIndiv;
+  }
+  for (const c of list) qs.push(makeQuestion(c, opts.type));
+  return qs;
+}
+
+/* ---------- picking cards ---------- */
+function pickForDeck(cards, n) {
+  const due = shuffle(cards.filter(c => isDue(c.id)));
+  const fresh = cards.filter(c => isNew(c.id));
+  const rest = shuffle(cards.filter(c => !isDue(c.id) && !isNew(c.id)));
+  return due.concat(fresh, rest).slice(0, n);
+}
+function dailyMixCards() {
+  const n = state.settings.mixSize;
+  const topics = state.settings.mixTopics;
+  const mine = mineCards();
+  const topicCards = allBuiltIn().filter(c => topics.includes(c.topic));
+  const out = [];
+  const add = arr => { for (const c of arr) { if (out.length >= n) break; if (!out.includes(c)) out.push(c); } };
+  add(shuffle(mine.filter(c => isDue(c.id))));
+  add(shuffle(topicCards.filter(c => isDue(c.id))));
+  add(mine.filter(c => isNew(c.id)));
+  // new topic cards, taken round-robin across decks in deck order
+  const fresh = DECKS.filter(d => topics.includes(d.topic)).map(d => d.cards.filter(c => isNew(c.id)));
+  const rr = [];
+  for (let i = 0; rr.length < n * 2 && fresh.some(f => f.length > i); i++) for (const f of shuffle(fresh)) if (f[i]) rr.push(f[i]);
+  add(rr);
+  add(shuffle(mine.concat(topicCards)));
+  return shuffle(out);
+}
+function dueCount() { return allCards().filter(c => isDue(c.id)).length; }
+
+/* ---------- session (full-screen puzzles) ---------- */
+let S = null;
+function startSession(title, questions, opts = {}) {
+  if (!questions.length) { toast('Nothing to practice here yet'); return; }
+  S = { title, qs: questions, i: 0, right: 0, wrong: 0, requeued: new Set(), opts, missed: [] };
+  $('#session').classList.remove('hidden');
+  document.body.style.overflow = 'hidden';
+  renderQ();
+}
+function endSession() {
+  $('#session').classList.add('hidden'); $('#session').innerHTML = '';
+  document.body.style.overflow = ''; S = null; render();
+}
+function sessionHead() {
+  const pct = Math.round((S.i / S.qs.length) * 100);
+  return `<div class="shead"><button class="x" data-act="close" aria-label="Close">✕</button>
+    <div class="prog"><span style="width:${pct}%"></span></div><div class="count">${Math.min(S.i + 1, S.qs.length)}/${S.qs.length}</div></div>`;
+}
+function answerCard(card, correct) {
+  grade(card, correct);
+  if (correct) S.right++; else {
+    S.wrong++; S.missed.push(card);
+    const cur = S.qs[S.i];
+    if (!S.requeued.has(card.id) && cur.type !== 'match') { S.requeued.add(card.id); S.qs.push(cur.type === 'flash' ? { type: 'flash', card } : makeQuestion(card)); }
+  }
+}
+function renderQ() {
+  const el = $('#session');
+  if (S.i >= S.qs.length) return renderDone();
+  const q = S.qs[S.i];
+  if (q.type === 'match') return renderMatch(q);
+  if (q.type === 'flash') return renderFlash(q);
+  const c = q.card;
+  let label, prompt, cls = '';
+  if (q.type === 'meaning') { label = 'Pick the meaning'; prompt = esc(c.term) + (c.pos ? ` <span class="muted small">(${esc(c.pos)})</span>` : ''); }
+  else if (q.type === 'term') { label = 'Name the term'; prompt = esc(c.def); cls = 'long'; }
+  else { label = 'Fill in the blank'; prompt = blankSentence(c); cls = 'long'; }
+  const typed = q.type === 'blank' && state.settings.typeBlanks;
+  el.innerHTML = `${sessionHead()}<div class="sbody">
+    <div class="qtype">${label} · ${esc(S.title)}</div>
+    <div class="prompt ${cls}">${prompt}</div>
+    ${typed
+      ? `<div class="choices"><input id="typed" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Type the missing word">
+         <button class="btn" data-act="checktyped">Check</button></div>`
+      : `<div class="choices">${q.choices.map((ch, k) => `<button class="choice" data-k="${k}">${esc(ch)}</button>`).join('')}</div>`}
+    <div id="fb"></div></div>`;
+  if (typed) { const inp = $('#typed'); inp.focus(); inp.addEventListener('keydown', e => { if (e.key === 'Enter') checkTyped(); }); }
+}
+function showFeedback(ok, q) {
+  const c = q.card;
+  const extra = q.type === 'meaning' ? '' : `<div class="small muted">${esc(c.def)}</div>`;
+  $('#fb').innerHTML = `<div class="feedback ${ok ? 'good' : 'bad'}">
+      <strong>${ok ? 'Right.' : 'Not quite.'}</strong> <strong>${esc(c.term)}</strong>${q.type === 'meaning' ? ': ' + esc(c.def) : ''}
+      ${extra}${c.hook ? `<div class="small" style="margin-top:6px">💡 ${esc(c.hook)}</div>` : ''}
+    </div><button class="btn" style="margin-top:12px" data-act="next">${S.i + 1 >= S.qs.length ? 'Finish' : 'Next'}</button>`;
+  $('#fb [data-act="next"]').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
+function choose(k) {
+  const q = S.qs[S.i];
+  if (q.done) return; q.done = true;
+  const ok = q.choices[k] === q.answer;
+  document.querySelectorAll('.choice').forEach((b, idx) => {
+    b.disabled = true;
+    if (q.choices[idx] === q.answer) b.classList.add('right'); else if (idx === k) b.classList.add('wrong');
+  });
+  answerCard(q.card, ok);
+  showFeedback(ok, q);
+}
+const norm = s => s.toLowerCase().replace(/[^a-z0-9 ]/g, '').replace(/\s+/g, ' ').trim();
+function checkTyped() {
+  const q = S.qs[S.i]; if (q.done) return;
+  const v = $('#typed').value; if (!v.trim()) return;
+  q.done = true; $('#typed').disabled = true; $('[data-act="checktyped"]').remove();
+  const ok = norm(v) === norm(q.answer);
+  answerCard(q.card, ok);
+  showFeedback(ok, q);
+}
+function renderFlash(q) {
+  const c = q.card;
+  $('#session').innerHTML = `${sessionHead()}<div class="sbody">
+    <div class="qtype">Learn · ${esc(S.title)}</div>
+    <div class="flash"><div class="term">${esc(c.term)}</div>
+      <div class="back ${q.shown ? '' : 'hidden'}">
+        <div class="def">${esc(c.def)}${c.ex ? `<div class="ex">${esc(c.ex)}</div>` : ''}</div>
+        ${c.hook ? `<div class="small">💡 ${esc(c.hook)}</div>` : ''}
+      </div></div>
+    ${q.shown
+      ? `<div class="btns two"><button class="btn alt" data-act="flash" data-ok="0">Missed it</button><button class="btn" data-act="flash" data-ok="1">Knew it</button></div>`
+      : `<button class="btn" data-act="reveal">Show meaning</button>`}
+    </div>`;
+}
+function renderMatch(q) {
+  if (!q.state) {
+    q.state = { left: shuffle(q.cards), right: shuffle(q.cards), sel: null, done: new Set(), missed: new Set() };
+  }
+  const st = q.state;
+  $('#session').innerHTML = `${sessionHead()}<div class="sbody">
+    <div class="qtype">Match the term to its meaning · ${esc(S.title)}</div>
+    <div class="match"><div class="col">${st.left.map(c => `<button class="mitem term ${st.done.has(c.id) ? 'done' : ''} ${st.sel === c.id ? 'sel' : ''}" data-ml="${esc(c.id)}" ${st.done.has(c.id) ? 'disabled' : ''}>${esc(c.term)}</button>`).join('')}</div>
+    <div class="col">${st.right.map(c => `<button class="mitem ${st.done.has(c.id) ? 'done' : ''}" data-mr="${esc(c.id)}" ${st.done.has(c.id) ? 'disabled' : ''}>${esc(c.def)}</button>`).join('')}</div></div>
+    <p class="small muted">Tap a term, then its meaning.</p>
+    ${st.done.size === q.cards.length ? `<button class="btn" data-act="next">${S.i + 1 >= S.qs.length ? 'Finish' : 'Next'}</button>` : ''}
+    </div>`;
+}
+function matchTap(side, id, btn) {
+  const q = S.qs[S.i], st = q.state;
+  if (side === 'l') { st.sel = id; renderMatch(q); return; }
+  if (!st.sel) { toast('Tap a term first'); return; }
+  const card = q.cards.find(c => c.id === st.sel);
+  if (st.sel === id) {
+    st.done.add(id);
+    if (!st.missed.has(id)) { grade(card, true); S.right++; }
+    st.sel = null; renderMatch(q);
+  } else {
+    if (!st.missed.has(st.sel)) { st.missed.add(st.sel); grade(card, false); S.wrong++; S.missed.push(card); }
+    btn.classList.add('shake'); setTimeout(() => btn.classList.remove('shake'), 350);
+  }
+}
+function renderDone() {
+  const total = S.right + S.wrong;
+  const st = streakInfo();
+  const missed = [...new Map(S.missed.map(c => [c.id, c])).values()];
+  $('#session').innerHTML = `<div class="sbody" style="justify-content:center">
+    <div class="card" style="text-align:center"><div class="qtype">${esc(S.title)} done</div>
+      <div class="big-num">${S.right}/${total}</div><div class="muted">answers right</div>
+      <p>${st.todayDone ? `🔥 Streak: ${st.cur} day${st.cur === 1 ? '' : 's'}` : `${STREAK_MIN - st.todayN} more answer${STREAK_MIN - st.todayN === 1 ? '' : 's'} today to keep your streak`}</p></div>
+    ${missed.length ? `<div class="card"><h2>Coming back sooner</h2>${missed.map(c => `<div class="def"><strong>${esc(c.term)}</strong>: ${esc(c.def)}</div>`).join('')}</div>` : ''}
+    <button class="btn" data-act="close">Done</button></div>`;
+}
+$('#session').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b || !S) return;
+  const act = b.dataset.act;
+  if (act === 'close') {
+    if (S.i < S.qs.length && S.right + S.wrong > 0 && !confirm('Stop here? Answers so far are saved.')) return;
+    return endSession();
+  }
+  if (act === 'next') { S.i++; return renderQ(); }
+  if (act === 'checktyped') return checkTyped();
+  if (act === 'reveal') { S.qs[S.i].shown = true; return renderFlash(S.qs[S.i]); }
+  if (act === 'flash') { const ok = b.dataset.ok === '1'; answerCard(S.qs[S.i].card, ok); S.i++; return renderQ(); }
+  if (b.dataset.k !== undefined) return choose(Number(b.dataset.k));
+  if (b.dataset.ml) return matchTap('l', b.dataset.ml, b);
+  if (b.dataset.mr) return matchTap('r', b.dataset.mr, b);
+});
+
+/* ---------- session launchers ---------- */
+function runDaily() { startSession('Daily mix', buildQuestions(dailyMixCards(), { match: true })); }
+function runReview() {
+  const due = shuffle(allCards().filter(c => isDue(c.id))).slice(0, 20);
+  startSession('Review', buildQuestions(due, { match: due.length >= 10 }));
+}
+function runDeck(deckId, mode) {
+  const d = deckById(deckId); if (!d) return;
+  const name = d.name;
+  if (mode === 'learn') {
+    const cards = pickForDeck(d.cards, 10);
+    return startSession(name, cards.map(c => ({ type: 'flash', card: c })));
+  }
+  if (mode === 'match') {
+    if (d.cards.length < 4) return toast('Need at least 4 words to match');
+    const cards = pickForDeck(d.cards, 10);
+    const rounds = [];
+    for (let i = 0; i + 4 <= cards.length; i += 5) rounds.push({ type: 'match', cards: cards.slice(i, i + 5) });
+    return startSession(name, rounds);
+  }
+  if (mode === 'blank') {
+    const cards = pickForDeck(d.cards.filter(hasBlank), 10);
+    return startSession(name, buildQuestions(cards, { type: 'blank' }));
+  }
+  startSession(name, buildQuestions(pickForDeck(d.cards, 10)));
+}
+
+/* ---------- views ---------- */
+let tab = 'today';
+const TITLES = { today: 'Today', lookup: 'Look up', topics: 'Topics', mine: 'My words', progress: 'Progress' };
+function render() {
+  $('#viewTitle').textContent = TITLES[tab];
+  document.querySelectorAll('#tabbar button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
+  renderStreakChip();
+  ({ today: viewToday, lookup: viewLookup, topics: viewTopics, mine: viewMine, progress: viewProgress })[tab]();
+}
+$('#tabbar').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; tab = b.dataset.tab; render(); window.scrollTo(0, 0); });
+
+function wordOfDay() {
+  const pool = DECKS.filter(d => d.topic === 'words' && d.id !== 'roots').flatMap(d => d.cards);
+  const t = today(); let h = 0; for (const ch of t) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return pool[h % pool.length];
+}
+function backupNag() {
+  const t = today();
+  if (!state.lastBackup) return daysBetween(state.created, t) >= 7 && Object.keys(state.srs).length > 0;
+  return daysBetween(state.lastBackup.slice(0, 10), t) >= 7;
+}
+function viewToday() {
+  const st = streakInfo();
+  const due = dueCount();
+  const w = wordOfDay();
+  const mixN = Math.min(state.settings.mixSize, allCards().length);
+  $('#view').innerHTML = `
+    ${backupNag() ? `<div class="card banner"><div class="spread"><div><strong>Back up your progress</strong><div class="small muted">${state.lastBackup ? `Last backup ${esc(niceDate(state.lastBackup.slice(0, 10)))}` : 'No backup yet'}. It all lives on this phone.</div></div>
+      <button class="btn small" data-go="backup">Back up</button></div></div>` : ''}
+    <div class="card">
+      <div class="spread"><div><h2>Daily mix</h2><div class="muted small">${mixN} questions: your saved words first, then due cards, then new ones</div></div></div>
+      <button class="btn" style="margin-top:12px" data-run="daily">Start daily mix</button>
+      <p class="small muted" style="margin:10px 0 0">${st.todayDone ? `✓ Today counts toward your streak (${st.todayN} answered)` : `${st.todayN}/${STREAK_MIN} answers today to keep your streak`}</p>
+    </div>
+    <div class="card">
+      <div class="spread"><div><h2>Review due</h2><div class="muted small">${due ? `${due} card${due === 1 ? '' : 's'} ready to review` : 'Nothing due right now'}</div></div>
+      <button class="btn small ${due ? '' : 'alt'}" data-run="review" ${due ? '' : 'disabled'}>Review</button></div>
+    </div>
+    ${w ? `<div class="card"><div class="qtype">Word of the day</div><h2>${esc(w.term)}</h2>
+      <div class="def">${esc(w.def)}${w.ex ? `<div class="ex">${esc(w.ex)}</div>` : ''}</div>${w.hook ? `<div class="small">💡 ${esc(w.hook)}</div>` : ''}
+      <div class="row" style="margin-top:8px">${statusTag(w.id)}</div></div>` : ''}
+    <div class="card"><h2>Look something up</h2><div class="row"><input id="quickq" placeholder="A word or phrase" enterkeyhint="search"><button class="btn small" data-go="lookup">Go</button></div></div>`;
+  const q = $('#quickq');
+  q.addEventListener('keydown', e => { if (e.key === 'Enter') goLookup(q.value); });
+}
+function goLookup(q) { tab = 'lookup'; render(); if (q && q.trim()) { $('#lq').value = q.trim(); doLookup(q.trim()); } }
+
+/* ----- Look up ----- */
+let lastLookup = null;
+function viewLookup() {
+  $('#view').innerHTML = `
+    <div class="card"><div class="row"><input id="lq" placeholder="Word or phrase, e.g. pernicious, stare decisis" enterkeyhint="search" autocapitalize="off">
+      <button class="btn small" id="lgo">Look up</button></div>
+      <p class="small muted" style="margin:8px 0 0">Checks your topics first, then a free online dictionary. Phrases also check Wikipedia.</p></div>
+    <div id="lres"></div>`;
+  const inp = $('#lq');
+  inp.addEventListener('keydown', e => { if (e.key === 'Enter') doLookup(inp.value); });
+  $('#lgo').onclick = () => doLookup(inp.value);
+  if (lastLookup) { inp.value = lastLookup.q; $('#lres').innerHTML = lastLookup.html; }
+}
+function localMatches(q) {
+  const k = q.toLowerCase();
+  const all = allCards();
+  const exact = all.filter(c => c.term.toLowerCase() === k);
+  const part = all.filter(c => c.term.toLowerCase() !== k && (c.term.toLowerCase().includes(k) || (k.length > 3 && c.def.toLowerCase().includes(k))));
+  return exact.concat(part).slice(0, 5);
+}
+const pending = {}; // results waiting to be saved, keyed by index
+async function doLookup(raw) {
+  const q = (raw || '').trim(); if (!q) return;
+  $('#lq').blur();
+  const res = $('#lres');
+  res.innerHTML = '<div class="card muted">Looking up…</div>';
+  let html = '';
+  Object.keys(pending).forEach(k => delete pending[k]);
+  let n = 0;
+  const local = localMatches(q);
+  if (local.length) {
+    html += `<div class="card"><div class="qtype">In your topics</div>${local.map(c => `<div class="def"><strong>${esc(c.term)}</strong> <span class="tag">${esc(c.deck === 'mine' ? 'My words' : deckById(c.deck).name)}</span><div>${esc(c.def)}</div>${c.ex ? `<div class="ex">${esc(c.ex)}</div>` : ''}</div>`).join('')}</div>`;
+  }
+  let dictOK = false;
+  try {
+    const r = await fetch(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(q.toLowerCase())}`);
+    if (r.ok) {
+      const data = await r.json();
+      if (Array.isArray(data) && data.length) {
+        dictOK = true;
+        for (const entry of data.slice(0, 2)) {
+          const phon = entry.phonetic || (entry.phonetics || []).find(p => p.text)?.text || '';
+          const audio = (entry.phonetics || []).find(p => p.audio)?.audio || '';
+          html += `<div class="card"><div class="spread"><h2>${esc(entry.word)}</h2>${audio ? `<button class="btn small alt" data-audio="${esc(audio)}">▶︎ Say it</button>` : ''}</div>
+            ${phon ? `<div class="muted">${esc(phon)}</div>` : ''}`;
+          for (const m of entry.meanings || []) {
+            html += `<div class="pos">${esc(m.partOfSpeech || '')}</div>`;
+            for (const d of (m.definitions || []).slice(0, 3)) {
+              const id = n++;
+              pending[id] = { term: entry.word, def: d.definition, ex: d.example || '', pos: m.partOfSpeech || '', source: 'dictionary' };
+              html += `<div class="def">${esc(d.definition)}${d.example ? `<div class="ex">“${esc(d.example)}”</div>` : ''}
+                <div style="margin-top:6px"><button class="btn small alt" data-save="${id}">☆ Save this meaning</button></div></div>`;
+            }
+            const syn = [...new Set([...(m.synonyms || []), ...(m.definitions || []).flatMap(d => d.synonyms || [])])].slice(0, 6);
+            if (syn.length) html += `<div class="small muted">Similar: ${syn.map(esc).join(', ')}</div>`;
+          }
+          if (entry.origin) html += `<h3>Origin</h3><div class="small">${esc(entry.origin)}</div>`;
+          const src = (entry.sourceUrls || [])[0];
+          if (src && /^https:\/\//.test(src)) html += `<p class="small muted" style="margin-bottom:0">Full entry and word history: <a href="${esc(src)}" target="_blank" rel="noopener">${esc(src.replace(/^https:\/\//, ''))}</a></p>`;
+          html += `</div>`;
+        }
+      }
+    }
+  } catch (e) { /* offline or blocked */ }
+  if (!dictOK) {
+    try {
+      const r = await fetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(q.replace(/ /g, '_'))}`);
+      if (r.ok) {
+        const w = await r.json();
+        if (w.type === 'standard' && w.extract) {
+          const id = n++;
+          const first = w.extract.split(/(?<=\.)\s/)[0];
+          pending[id] = { term: w.title, def: first, ex: '', pos: '', source: 'wikipedia' };
+          html += `<div class="card"><div class="qtype">From Wikipedia</div><h2>${esc(w.title)}</h2>${w.description ? `<div class="muted small">${esc(w.description)}</div>` : ''}
+            <div class="def">${esc(w.extract)}<div style="margin-top:6px"><button class="btn small alt" data-save="${id}">☆ Save to my words</button></div></div>
+            ${w.content_urls?.mobile?.page ? `<a class="small" href="${esc(w.content_urls.mobile.page)}" target="_blank" rel="noopener">Read more on Wikipedia</a>` : ''}</div>`;
+        }
+      }
+    } catch (e) { /* ignore */ }
+  }
+  if (!html) {
+    html = `<div class="card"><strong>No definition found for “${esc(q)}”.</strong>
+      <p class="small muted">Check the spelling, try the base form (run instead of running), or you may be offline. You can still save it with your own definition.</p></div>`;
+  }
+  const id = n++;
+  pending[id] = { term: q, def: '', ex: '', pos: '', source: 'own' };
+  html += `<button class="btn alt" data-save="${id}">✎ Save “${esc(q)}” with my own definition</button>`;
+  lastLookup = { q, html };
+  res.innerHTML = html;
+}
+$('#view').addEventListener('click', e => {
+  const b = e.target.closest('button, [data-run], [data-go], [data-deck]'); if (!b) return;
+  if (b.dataset.audio) { try { new Audio(b.dataset.audio).play(); } catch { } return; }
+  if (b.dataset.save !== undefined) { const p = pending[b.dataset.save]; if (p) openSaveSheet(p); return; }
+  if (b.dataset.run === 'daily') return runDaily();
+  if (b.dataset.run === 'review') return runReview();
+  if (b.dataset.deck) return runDeck(b.dataset.deck, b.dataset.mode);
+  if (b.dataset.go === 'lookup') return goLookup($('#quickq')?.value || '');
+  if (b.dataset.go === 'backup') { tab = 'progress'; render(); setTimeout(() => $('#backupCard')?.scrollIntoView({ behavior: 'smooth' }), 50); return; }
+  if (b.dataset.edit) return openSaveSheet(state.saved.find(w => w.id === b.dataset.edit), true);
+});
+
+/* ----- Save / edit sheet ----- */
+function openSaveSheet(p, editing = false) {
+  if (!p) return;
+  const sheet = $('#sheet');
+  const tag = p.tag || (tab === 'topics' ? 'words' : 'words');
+  sheet.innerHTML = `<div class="panel">
+    <div class="spread"><h2 style="margin:0">${editing ? 'Edit word' : 'Save to my words'}</h2><button class="x btn small alt" data-close>✕</button></div>
+    <label>Word or phrase</label><input id="sv-term" value="${esc(p.term)}">
+    <label>Meaning</label><textarea id="sv-def">${esc(p.def)}</textarea>
+    <label>Example sentence <span class="small">(use the word in it to get fill-in-the-blank puzzles)</span></label><textarea id="sv-ex">${esc(p.ex || '')}</textarea>
+    <label>Memory hook <span class="small">(your own way to remember it)</span></label><input id="sv-hook" value="${esc(p.hook || '')}" placeholder="e.g. sounds like…, think of…">
+    <label>Topic</label><div class="seg" id="sv-tag">${Object.entries(TAG_NAMES).map(([k, v]) => `<button data-tag="${k}" class="${k === tag ? 'on' : ''}">${v}</button>`).join('')}</div>
+    <div class="btns two" style="margin-top:16px">${editing ? '<button class="btn warn" data-del>Delete</button>' : '<button class="btn alt" data-close>Cancel</button>'}<button class="btn" data-ok>Save</button></div>
+  </div>`;
+  sheet.classList.remove('hidden');
+  sheet.onclick = e => {
+    if (e.target === sheet || e.target.closest('[data-close]')) { sheet.classList.add('hidden'); return; }
+    const tb = e.target.closest('[data-tag]');
+    if (tb) { sheet.querySelectorAll('[data-tag]').forEach(x => x.classList.toggle('on', x === tb)); return; }
+    if (e.target.closest('[data-del]')) {
+      if (!confirm(`Delete “${p.term}” from your words?`)) return;
+      state.saved = state.saved.filter(w => w.id !== p.id); delete state.srs[p.id]; save();
+      sheet.classList.add('hidden'); render(); return;
+    }
+    if (e.target.closest('[data-ok]')) {
+      const term = $('#sv-term').value.trim(), def = $('#sv-def').value.trim();
+      if (!term || !def) { toast('Add the word and its meaning'); return; }
+      const rec = { term, def, ex: $('#sv-ex').value.trim(), hook: $('#sv-hook').value.trim(),
+        tag: sheet.querySelector('[data-tag].on')?.dataset.tag || 'words', pos: p.pos || '' };
+      if (editing) Object.assign(state.saved.find(w => w.id === p.id), rec);
+      else {
+        let id = 'mine:' + slug(term), k = 2; while (state.saved.some(w => w.id === id)) id = `mine:${slug(term)}-${k++}`;
+        state.saved.unshift({ id, ...rec, added: today(), source: p.source || 'own' });
+      }
+      save(); sheet.classList.add('hidden'); toast(editing ? 'Saved' : `Saved “${term}”`); if (tab !== 'lookup') render();
+    }
+  };
+}
+
+/* ----- Topics ----- */
+function deckStats(cards) {
+  let seen = 0, mastered = 0, due = 0;
+  for (const c of cards) { const s = srs(c.id); if (!s) continue; seen++; if (s.box >= MASTER_BOX) mastered++; if (s.due <= today()) due++; }
+  return { total: cards.length, seen, mastered, due };
+}
+function progressBar(st) {
+  const m = st.total ? (st.mastered / st.total) * 100 : 0, s = st.total ? ((st.seen - st.mastered) / st.total) * 100 : 0;
+  return `<div class="bar"><span class="m" style="width:${m}%"></span><span class="s" style="width:${s}%"></span></div>`;
+}
+function viewTopics() {
+  let html = '';
+  for (const t of TOPICS) {
+    html += `<div class="topic-head">${esc(t.name)}</div><div class="card">`;
+    for (const d of DECKS.filter(x => x.topic === t.id)) {
+      const st = deckStats(d.cards);
+      const blanks = d.cards.some(hasBlank);
+      html += `<div class="deck"><div class="spread"><div class="name">${esc(d.name)}</div><div class="small muted">${st.total} cards</div></div>
+        ${d.blurb ? `<div class="small muted">${esc(d.blurb)}</div>` : ''}
+        ${progressBar(st)}
+        <div class="small muted" style="margin-top:4px">${st.seen} started · ${st.mastered} mastered${st.due ? ` · <span style="color:var(--accent-2)">${st.due} due</span>` : ''}</div>
+        <div class="btns ${blanks ? '' : ''}" style="grid-template-columns:repeat(${blanks ? 4 : 3},1fr)">
+          <button class="btn small alt" data-deck="${d.id}" data-mode="learn">Learn</button>
+          <button class="btn small" data-deck="${d.id}" data-mode="quiz">Quiz</button>
+          <button class="btn small alt" data-deck="${d.id}" data-mode="match">Match</button>
+          ${blanks ? `<button class="btn small alt" data-deck="${d.id}" data-mode="blank">Blanks</button>` : ''}
+        </div></div>`;
+    }
+    html += `</div>`;
+  }
+  html += `<p class="small muted">Learn shows flashcards. Quiz mixes meaning, term and fill-in-the-blank questions. Codes and standards cards cover what each code is for, not the code text itself, so check the current edition your job uses.</p>`;
+  $('#view').innerHTML = html;
+}
+
+/* ----- My words ----- */
+function viewMine() {
+  const words = state.saved;
+  const st = deckStats(mineCards());
+  $('#view').innerHTML = `
+    <div class="card"><div class="spread"><div><h2>${words.length} saved word${words.length === 1 ? '' : 's'}</h2>
+      <div class="small muted">${st.mastered} mastered · ${st.due} due</div></div></div>
+      ${words.length >= 1 ? `<div class="btns">
+        <button class="btn small alt" data-deck="mine" data-mode="learn">Learn</button>
+        <button class="btn small" data-deck="mine" data-mode="quiz">Quiz</button>
+        <button class="btn small alt" data-deck="mine" data-mode="match">Match</button></div>` : ''}
+    </div>
+    ${words.length ? `<input id="mfilter" placeholder="Filter my words" style="margin-bottom:10px">` : `<div class="card muted">Words you save from Look up land here, and they go first in your daily mix.</div>`}
+    <div id="mlist"></div>
+    <button class="btn alt" id="addown" style="margin-top:6px">＋ Add a word by hand</button>`;
+  const list = $('#mlist');
+  const draw = f => {
+    const k = (f || '').toLowerCase();
+    list.innerHTML = words.filter(w => !k || w.term.toLowerCase().includes(k) || w.def.toLowerCase().includes(k)).map(w => `
+      <div class="card"><div class="spread"><h2 style="margin:0">${esc(w.term)}</h2><button class="btn small alt" data-edit="${esc(w.id)}">Edit</button></div>
+        <div class="row wrap" style="margin:4px 0">${statusTag(w.id)} <span class="tag">${esc(TAG_NAMES[w.tag] || 'Other')}</span>${w.pos ? ` <span class="tag">${esc(w.pos)}</span>` : ''}</div>
+        <div>${esc(w.def)}</div>${w.ex ? `<div class="small muted"><em>${esc(w.ex)}</em></div>` : ''}${w.hook ? `<div class="small">💡 ${esc(w.hook)}</div>` : ''}
+      </div>`).join('');
+  };
+  draw('');
+  $('#mfilter')?.addEventListener('input', e => draw(e.target.value));
+  $('#addown').onclick = () => openSaveSheet({ term: '', def: '', ex: '', source: 'own' });
+}
+
+/* ----- Progress, settings, backup ----- */
+function viewProgress() {
+  const st = streakInfo();
+  const days = Object.values(state.log);
+  const answered = days.reduce((a, d) => a + d.n, 0), right = days.reduce((a, d) => a + d.ok, 0);
+  const rows = TOPICS.map(t => ({ name: t.name, st: deckStats(allBuiltIn().filter(c => c.topic === t.id)) }));
+  rows.push({ name: 'My words', st: deckStats(mineCards()) });
+  // last 14 days
+  const strip = Array.from({ length: 14 }, (_, i) => addDays(today(), i - 13)).map(d => {
+    const n = state.log[d]?.n || 0;
+    return `<div title="${d}: ${n}" style="flex:1;height:26px;border-radius:5px;background:${n >= STREAK_MIN ? 'var(--good)' : n ? 'var(--accent-2)' : 'var(--soft)'};opacity:${n >= STREAK_MIN ? 1 : n ? .6 : 1}"></div>`;
+  }).join('');
+  const s = state.settings;
+  $('#view').innerHTML = `
+    <div class="stat-grid">
+      <div class="card"><div class="big-num">${st.cur}</div><div class="small muted">day streak</div></div>
+      <div class="card"><div class="big-num">${st.best}</div><div class="small muted">best streak</div></div>
+      <div class="card"><div class="big-num">${answered ? Math.round((right / answered) * 100) : 0}%</div><div class="small muted">right, ${answered} answered</div></div>
+    </div>
+    <div class="card" style="margin-top:12px"><div class="small muted">Last 14 days (green = counted toward the streak, ${STREAK_MIN}+ answers)</div><div class="row" style="gap:4px;margin-top:8px">${strip}</div></div>
+    <div class="card"><h2>Mastered by topic</h2>
+      ${rows.map(r => `<div style="margin-top:12px"><div class="spread"><strong>${esc(r.name)}</strong><span class="small muted">${r.st.mastered}/${r.st.total} mastered</span></div>${progressBar(r.st)}
+        <div class="small muted">${r.st.seen} started${r.st.due ? ` · ${r.st.due} due` : ''}</div></div>`).join('')}
+      <p class="small muted" style="margin-bottom:0">A card counts as mastered once you've got it right enough times in a row that it's spaced two weeks out. Miss it and it starts over.</p>
+    </div>
+    <div class="card"><h2>Settings</h2>
+      <div class="toggle"><span>Daily mix size</span><div class="seg" id="mixsize">${[5, 10, 15, 20].map(n => `<button data-n="${n}" class="${s.mixSize === n ? 'on' : ''}">${n}</button>`).join('')}</div></div>
+      <div class="toggle" style="display:block"><div>Topics in the daily mix</div><div class="seg" id="mixtopics" style="margin-top:8px">${TOPICS.map(t => `<button data-t="${t.id}" class="${s.mixTopics.includes(t.id) ? 'on' : ''}">${esc(t.name)}</button>`).join('')}</div></div>
+      <label class="toggle"><span>Type the answer on fill-in-the-blank<br><span class="small muted">Harder, and better for remembering spelling</span></span><input type="checkbox" id="typeblanks" ${s.typeBlanks ? 'checked' : ''}></label>
+    </div>
+    <div class="card" id="backupCard"><h2>Backup</h2>
+      <p class="small muted" style="margin-top:0">Your progress and saved words live only on this phone. A backup file lets you restore them if Safari data gets cleared or you switch phones. ${state.lastBackup ? `Last backup: ${esc(niceDate(state.lastBackup.slice(0, 10)))}.` : 'No backup yet.'}</p>
+      <div class="btns two"><button class="btn" id="exportbtn">Save backup file</button><button class="btn alt" id="importbtn">Restore from file</button></div>
+      <input type="file" id="importfile" accept="application/json,.json" class="hidden">
+    </div>
+    <div class="card"><div class="spread"><span class="small muted">Word Puzzle v${APP_VERSION} · ${allBuiltIn().length} built-in cards</span><button class="btn small warn" id="resetbtn">Reset all</button></div></div>`;
+  $('#mixsize').onclick = e => { const b = e.target.closest('[data-n]'); if (!b) return; s.mixSize = Number(b.dataset.n); save(); render(); };
+  $('#mixtopics').onclick = e => {
+    const b = e.target.closest('[data-t]'); if (!b) return;
+    const t = b.dataset.t; s.mixTopics = s.mixTopics.includes(t) ? s.mixTopics.filter(x => x !== t) : s.mixTopics.concat(t);
+    if (!s.mixTopics.length) s.mixTopics = [t];
+    save(); render();
+  };
+  $('#typeblanks').onchange = e => { s.typeBlanks = e.target.checked; save(); };
+  $('#exportbtn').onclick = exportBackup;
+  $('#importbtn').onclick = () => $('#importfile').click();
+  $('#importfile').onchange = e => importBackup(e.target.files[0]);
+  $('#resetbtn').onclick = () => {
+    if (!confirm('Erase all progress and saved words on this phone?')) return;
+    if (!confirm('Last check: this can’t be undone unless you have a backup file. Erase everything?')) return;
+    state = freshState(); save(); render();
+  };
+}
+async function exportBackup() {
+  state.lastBackup = new Date().toISOString(); save();
+  const blob = new Blob([JSON.stringify({ app: 'word-puzzle', exported: state.lastBackup, state }, null, 1)], { type: 'application/json' });
+  const name = `word-puzzle-backup-${today()}.json`;
+  try {
+    const file = new File([blob], name, { type: 'application/json' });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: name }); render(); return; }
+  } catch (e) { if (e && e.name === 'AbortError') { render(); return; } }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+  render();
+}
+function importBackup(file) {
+  if (!file) return;
+  const r = new FileReader();
+  r.onload = () => {
+    try {
+      const data = JSON.parse(r.result);
+      const st = data.state || data;
+      if (!st || typeof st.srs !== 'object' || !Array.isArray(st.saved)) throw new Error('bad');
+      if (!confirm(`Replace what's on this phone with the backup from ${data.exported ? niceDate(data.exported.slice(0, 10)) : 'that file'}? (${st.saved.length} saved words)`)) return;
+      state = Object.assign(freshState(), st); state.settings = Object.assign(freshState().settings, st.settings || {});
+      save(); toast('Backup restored'); render();
+    } catch { toast('That file isn’t a Word Puzzle backup'); }
+  };
+  r.readAsText(file);
+}
+
+/* ---------- start ---------- */
+render();
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => { });
