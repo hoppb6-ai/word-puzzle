@@ -1,7 +1,8 @@
 /* Offline support: app files come from the network when online (so updates show up right away)
    and from the cache when offline. Dictionary lookups are never cached. */
-const CACHE = 'word-puzzle-v1';
+const CACHE = 'word-puzzle-v2';
 const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'data/words.js', 'data/gov.js', 'data/trades.js',
+  'data/trivia-history.js', 'data/trivia-geo.js', 'data/trivia-science.js', 'data/trivia-arts.js', 'data/trivia-life.js',
   'manifest.json', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL))); self.skipWaiting(); });
 self.addEventListener('activate', e => {

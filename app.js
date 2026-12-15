@@ -1,9 +1,9 @@
-/* Word Puzzle — v1
+/* Word Puzzle — v1.1 (adds general knowledge and trivia decks)
    Static app: no accounts, no keys. Progress lives in localStorage on this phone.
    Card decks come from data/*.js (window.DECKS). */
 'use strict';
 
-const APP_VERSION = '1.0';
+const APP_VERSION = '1.1';
 const STORE_KEY = 'wordpuzzle.v1';
 const INTERVALS = [0, 1, 3, 7, 14, 30, 60]; // days per Leitner box
 const MASTER_BOX = 4;                        // box 4 = holding at a 14-day gap
@@ -12,7 +12,14 @@ const TOPICS = [
   { id: 'words', name: 'Words & Phrases' },
   { id: 'gov', name: 'US Government' },
   { id: 'trades', name: 'Trades' },
+  { id: 'history', name: 'History', trivia: true },
+  { id: 'geo', name: 'Geography', trivia: true },
+  { id: 'science', name: 'Science & Nature', trivia: true },
+  { id: 'arts', name: 'Arts, Culture & Words', trivia: true },
+  { id: 'life', name: 'Sports & Everyday Life', trivia: true },
 ];
+const TRIVIA_TOPICS = TOPICS.filter(t => t.trivia).map(t => t.id);
+const TRIVIA_FILES = TRIVIA_TOPICS.map(t => `data/trivia-${t}.js`);
 const TAG_NAMES = { words: 'Words', gov: 'Government', trades: 'Trades', other: 'Other' };
 
 /* ---------- helpers ---------- */
@@ -31,7 +38,8 @@ function toast(msg) { const t = document.createElement('div'); t.className = 'to
 
 /* ---------- state ---------- */
 function freshState() {
-  return { v: 1, srs: {}, saved: [], log: {}, settings: { mixSize: 10, mixTopics: ['words', 'gov', 'trades'], typeBlanks: false },
+  return { v: 1, srs: {}, saved: [], log: {}, settings: { mixSize: 10, mixTopics: ['words', 'gov', 'trades'], typeBlanks: false,
+    triviaSize: 10, triviaTopics: TRIVIA_TOPICS.slice(), triviaDecks: [] },
     lastBackup: null, created: today() };
 }
 let state;
@@ -40,17 +48,43 @@ state.settings = Object.assign(freshState().settings, state.settings || {});
 function save() { localStorage.setItem(STORE_KEY, JSON.stringify(state)); }
 
 /* ---------- cards ---------- */
-const DECKS = (window.DECKS || []).map(d => ({
-  ...d,
-  cards: d.cards.map(([term, def, ex, hook]) => ({ id: `${d.id}:${slug(term)}`, term, def, ex: ex || '', hook: hook || '', deck: d.id, topic: d.topic })),
-}));
+// Word decks: [term, meaning, example, hook]. Trivia decks: [question, answer, kind, fact].
+// A trivia card keeps the answer in .term and the question in .def, so lookups and match rounds work the same.
+const qhash = s => { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(36); };
+function prepDeck(d) {
+  if (d.trivia) return { ...d, cards: d.cards.map(([q, a, kind, fact]) => ({ id: `${d.id}:${qhash(q)}`, term: a, def: q, ex: '', hook: fact || '', kind, trivia: true, deck: d.id, topic: d.topic })) };
+  return { ...d, cards: d.cards.map(([term, def, ex, hook]) => ({ id: `${d.id}:${slug(term)}`, term, def, ex: ex || '', hook: hook || '', deck: d.id, topic: d.topic })) };
+}
+let DECKS = [], ALL = [], WORDCARDS = [], TRIVIA = [], KIND = {};
+function indexDecks() {
+  DECKS = (window.DECKS || []).filter((d, i, a) => a.findIndex(x => x.id === d.id) === i).map(prepDeck);
+  ALL = DECKS.flatMap(d => d.cards);
+  WORDCARDS = ALL.filter(c => !c.trivia);
+  TRIVIA = ALL.filter(c => c.trivia);
+  KIND = {};
+  for (const c of TRIVIA) (KIND[c.kind] || (KIND[c.kind] = [])).push(c);
+}
+indexDecks();
 const MINE_DECK = { id: 'mine', topic: 'mine', name: 'My words' };
 function mineCards() {
   return state.saved.map(w => ({ id: w.id, term: w.term, def: w.def, ex: w.ex || '', hook: w.hook || '', pos: w.pos || '', deck: 'mine', topic: 'mine', tag: w.tag }));
 }
 function deckById(id) { return id === 'mine' ? { ...MINE_DECK, cards: mineCards() } : DECKS.find(d => d.id === id); }
-function allBuiltIn() { return DECKS.flatMap(d => d.cards); }
-function allCards() { return allBuiltIn().concat(mineCards()); }
+function allBuiltIn() { return ALL; }
+function allCards() { return ALL.concat(mineCards()); }
+
+/* Trivia decks are big, so they load after the first screen is up. */
+let triviaReady = null;
+function loadTrivia() {
+  if (triviaReady) return triviaReady;
+  triviaReady = Promise.all(TRIVIA_FILES.map(src => new Promise(res => {
+    const s = document.createElement('script'); s.src = src; s.async = false;
+    s.onload = () => res(true); s.onerror = () => res(false);
+    document.body.appendChild(s);
+  }))).then(r => { indexDecks(); if (!S) render(); return r.every(Boolean); });
+  return triviaReady;
+}
+function triviaLoaded() { return TRIVIA.length > 0; }
 
 /* ---------- spaced review (Leitner boxes) ---------- */
 const srs = id => state.srs[id];
@@ -105,10 +139,72 @@ function blankSentence(card) {
   const re = new RegExp(`\\b${card.term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'ig');
   return esc(card.ex).replace(new RegExp(re.source, 'ig'), '<span class="blank">&nbsp;</span>');
 }
+/* Wrong numbers that look believable: nearby years, or numbers of the same size and format. */
+function numberDistractors(answer, kind, n = 3) {
+  const m = String(answer).match(/^(-?)([\d,]*\d(?:\.\d+)?)(.*)$/);
+  if (!m) return null;
+  const neg = m[1] === '-', raw = m[2], suffix = m[3], commas = raw.includes(','), dec = (raw.split('.')[1] || '').length;
+  const val = (neg ? -1 : 1) * parseFloat(raw.replace(/,/g, ''));
+  const bc = /\bBC\b/i.test(suffix);
+  const fmt = v => {
+    let s = Math.abs(v).toFixed(dec);
+    if (commas || (Math.abs(v) >= 10000 && !(kind === 'year'))) { const [i, f] = s.split('.'); s = i.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + (f ? '.' + f : ''); }
+    return (v < 0 ? '-' : '') + s + suffix;
+  };
+  const cands = new Set();
+  const nowYear = new Date().getFullYear();
+  let guard = 0;
+  while (cands.size < n && guard++ < 200) {
+    let v;
+    if (kind === 'year') {
+      const span = bc ? 150 : val >= 1900 ? 12 : val >= 1700 ? 30 : val >= 1000 ? 60 : 150;
+      v = val + (Math.floor(Math.random() * span) + 1) * (Math.random() < .5 ? -1 : 1);
+      if (!bc && (v > nowYear || v < 1)) continue;
+      if (bc && v < 1) continue;
+    } else if (dec === 0 && Math.abs(val) <= 12) {
+      v = val + (Math.floor(Math.random() * 4) + 1) * (Math.random() < .5 ? -1 : 1);
+      if (val >= 0 && v < 0) continue;
+    } else {
+      const f = pick([0.5, 0.6, 0.7, 0.75, 0.8, 0.9, 1.1, 1.2, 1.25, 1.33, 1.5, 2]);
+      v = val * f;
+      if (dec === 0) {
+        const mag = Math.pow(10, Math.max(0, Math.floor(Math.log10(Math.abs(val))) - 1));
+        const step = /0$/.test(raw.replace(/,/g, '')) ? mag : 1; // keep round numbers round
+        v = Math.round(v / step) * step;
+      } else v = Number(v.toFixed(dec));
+    }
+    if (v === val) continue;
+    if (val >= 1 && v < 1 && kind !== 'year') continue;            // no "0 years" or "1 years"
+    if (v === 1 && /^ [a-z]+s$/i.test(suffix)) continue;
+    if (/percent|%/i.test(suffix) && v > 100) continue;
+    const s = fmt(v);
+    if (s !== answer) cands.add(s);
+  }
+  return cands.size >= n ? [...cands] : null;
+}
+function triviaDistractors(card, n = 3) {
+  if (card.kind === 'year' || card.kind === 'number') {
+    const nums = numberDistractors(card.term, card.kind, n);
+    if (nums) return nums;
+  }
+  const seen = new Set([card.term.toLowerCase()]);
+  const out = [];
+  const deckKind = (KIND[card.kind] || []).filter(c => c.deck === card.deck);
+  const pools = [deckKind, KIND[card.kind] || [], deckById(card.deck)?.cards || []];
+  for (const pool of pools) {
+    for (const c of shuffle(pool)) {
+      if (out.length >= n) return out;
+      const k = c.term.toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k); out.push(c.term);
+    }
+  }
+  return out;
+}
 function distractors(card, field, n = 3) {
   const seen = new Set([card[field].toLowerCase(), card.term.toLowerCase()]);
   const out = [];
-  const pools = [deckById(card.deck)?.cards || [], allCards().filter(c => c.topic === card.topic), allBuiltIn().filter(c => c.topic === (card.tag || card.topic)), allBuiltIn()];
+  const pools = [deckById(card.deck)?.cards || [], allCards().filter(c => c.topic === card.topic && !c.trivia), WORDCARDS.filter(c => c.topic === (card.tag || card.topic)), WORDCARDS];
   for (const pool of pools) {
     for (const c of shuffle(pool)) {
       if (out.length >= n) return out;
@@ -120,25 +216,38 @@ function distractors(card, field, n = 3) {
   return out;
 }
 function makeQuestion(card, forced) {
+  if (card.trivia) {
+    const wrong = triviaDistractors(card);
+    if (forced !== 'ask' && Math.random() < 0.2 && wrong.length) { // true or false, now and then
+      const truth = Math.random() < 0.5;
+      return { type: 'tf', card, shown: truth ? card.term : wrong[0], answer: truth ? 'True' : 'False', choices: ['True', 'False'] };
+    }
+    return { type: 'ask', card, answer: card.term, choices: shuffle([card.term, ...wrong]) };
+  }
   const types = ['meaning', 'term'];
   if (hasBlank(card)) types.push('blank', 'blank');
   const type = forced && (forced !== 'blank' || hasBlank(card)) ? forced : pick(types);
   if (type === 'meaning') return { type, card, answer: card.def, choices: shuffle([card.def, ...distractors(card, 'def')]) };
   return { type, card, answer: card.term, choices: shuffle([card.term, ...distractors(card, 'term')]) };
 }
+function uniqueTerms(cards) { const seen = new Set(); return cards.filter(c => { const k = c.term.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; }); }
 function buildQuestions(cards, opts = {}) {
   const qs = [];
   let list = cards.slice();
-  if (opts.match && list.length >= 8) { // drop a match round into the middle
-    const m = list.splice(list.length - 5, 5);
-    const qsIndiv = list.map(c => makeQuestion(c));
-    qsIndiv.splice(Math.floor(qsIndiv.length / 2), 0, { type: 'match', cards: m });
-    return qsIndiv;
+  if (opts.match && list.length >= 8) { // drop a match round into the middle, all words or all trivia
+    const words = list.filter(c => !c.trivia), triv = uniqueTerms(list.filter(c => c.trivia));
+    const src = words.length >= 5 ? words : triv.length >= 5 ? triv : null;
+    if (src) {
+      const m = src.slice(-5);
+      list = list.filter(c => !m.includes(c));
+      const qsIndiv = list.map(c => makeQuestion(c));
+      qsIndiv.splice(Math.floor(qsIndiv.length / 2), 0, { type: 'match', cards: m });
+      return qsIndiv;
+    }
   }
   for (const c of list) qs.push(makeQuestion(c, opts.type));
   return qs;
 }
-
 /* ---------- picking cards ---------- */
 function pickForDeck(cards, n) {
   const due = shuffle(cards.filter(c => isDue(c.id)));
@@ -200,7 +309,10 @@ function renderQ() {
   if (q.type === 'flash') return renderFlash(q);
   const c = q.card;
   let label, prompt, cls = '';
-  if (q.type === 'meaning') { label = 'Pick the meaning'; prompt = esc(c.term) + (c.pos ? ` <span class="muted small">(${esc(c.pos)})</span>` : ''); }
+  const deckName = c.trivia ? (deckById(c.deck)?.name || 'Trivia') : '';
+  if (q.type === 'ask') { label = deckName; prompt = esc(c.def); cls = 'long'; }
+  else if (q.type === 'tf') { label = `True or false · ${deckName}`; prompt = `${esc(c.def)}<div class="tfans">${esc(q.shown)}</div>`; cls = 'long'; }
+  else if (q.type === 'meaning') { label = 'Pick the meaning'; prompt = esc(c.term) + (c.pos ? ` <span class="muted small">(${esc(c.pos)})</span>` : ''); }
   else if (q.type === 'term') { label = 'Name the term'; prompt = esc(c.def); cls = 'long'; }
   else { label = 'Fill in the blank'; prompt = blankSentence(c); cls = 'long'; }
   const typed = q.type === 'blank' && state.settings.typeBlanks;
@@ -216,6 +328,14 @@ function renderQ() {
 }
 function showFeedback(ok, q) {
   const c = q.card;
+  if (c.trivia) {
+    $('#fb').innerHTML = `<div class="feedback ${ok ? 'good' : 'bad'}">
+        <strong>${ok ? 'Right.' : 'Not quite.'}</strong> The answer is <strong>${esc(c.term)}</strong>.
+        ${c.hook ? `<div class="small" style="margin-top:6px">💡 ${esc(c.hook)}</div>` : ''}
+      </div><button class="btn" style="margin-top:12px" data-act="next">${S.i + 1 >= S.qs.length ? 'Finish' : 'Next'}</button>`;
+    $('#fb [data-act="next"]').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    return;
+  }
   const extra = q.type === 'meaning' ? '' : `<div class="small muted">${esc(c.def)}</div>`;
   $('#fb').innerHTML = `<div class="feedback ${ok ? 'good' : 'bad'}">
       <strong>${ok ? 'Right.' : 'Not quite.'}</strong> <strong>${esc(c.term)}</strong>${q.type === 'meaning' ? ': ' + esc(c.def) : ''}
@@ -245,6 +365,18 @@ function checkTyped() {
 }
 function renderFlash(q) {
   const c = q.card;
+  if (c.trivia) {
+    $('#session').innerHTML = `${sessionHead()}<div class="sbody">
+    <div class="qtype">Learn · ${esc(S.title)}</div>
+    <div class="flash"><div class="qtext">${esc(c.def)}</div>
+      <div class="back ${q.shown ? '' : 'hidden'}"><div class="term">${esc(c.term)}</div>
+        ${c.hook ? `<div class="small">💡 ${esc(c.hook)}</div>` : ''}</div></div>
+    ${q.shown
+      ? `<div class="btns two"><button class="btn alt" data-act="flash" data-ok="0">Missed it</button><button class="btn" data-act="flash" data-ok="1">Knew it</button></div>`
+      : `<button class="btn" data-act="reveal">Show answer</button>`}
+    </div>`;
+    return;
+  }
   $('#session').innerHTML = `${sessionHead()}<div class="sbody">
     <div class="qtype">Learn · ${esc(S.title)}</div>
     <div class="flash"><div class="term">${esc(c.term)}</div>
@@ -263,10 +395,10 @@ function renderMatch(q) {
   }
   const st = q.state;
   $('#session').innerHTML = `${sessionHead()}<div class="sbody">
-    <div class="qtype">Match the term to its meaning · ${esc(S.title)}</div>
+    <div class="qtype">${q.cards[0].trivia ? 'Match each answer to its question' : 'Match the term to its meaning'} · ${esc(S.title)}</div>
     <div class="match"><div class="col">${st.left.map(c => `<button class="mitem term ${st.done.has(c.id) ? 'done' : ''} ${st.sel === c.id ? 'sel' : ''}" data-ml="${esc(c.id)}" ${st.done.has(c.id) ? 'disabled' : ''}>${esc(c.term)}</button>`).join('')}</div>
     <div class="col">${st.right.map(c => `<button class="mitem ${st.done.has(c.id) ? 'done' : ''}" data-mr="${esc(c.id)}" ${st.done.has(c.id) ? 'disabled' : ''}>${esc(c.def)}</button>`).join('')}</div></div>
-    <p class="small muted">Tap a term, then its meaning.</p>
+    <p class="small muted">${q.cards[0].trivia ? 'Tap an answer, then its question.' : 'Tap a term, then its meaning.'}</p>
     ${st.done.size === q.cards.length ? `<button class="btn" data-act="next">${S.i + 1 >= S.qs.length ? 'Finish' : 'Next'}</button>` : ''}
     </div>`;
 }
@@ -292,7 +424,7 @@ function renderDone() {
     <div class="card" style="text-align:center"><div class="qtype">${esc(S.title)} done</div>
       <div class="big-num">${S.right}/${total}</div><div class="muted">answers right</div>
       <p>${st.todayDone ? `🔥 Streak: ${st.cur} day${st.cur === 1 ? '' : 's'}` : `${STREAK_MIN - st.todayN} more answer${STREAK_MIN - st.todayN === 1 ? '' : 's'} today to keep your streak`}</p></div>
-    ${missed.length ? `<div class="card"><h2>Coming back sooner</h2>${missed.map(c => `<div class="def"><strong>${esc(c.term)}</strong>: ${esc(c.def)}</div>`).join('')}</div>` : ''}
+    ${missed.length ? `<div class="card"><h2>Coming back sooner</h2>${missed.map(c => c.trivia ? `<div class="def">${esc(c.def)} <strong>${esc(c.term)}</strong></div>` : `<div class="def"><strong>${esc(c.term)}</strong>: ${esc(c.def)}</div>`).join('')}</div>` : ''}
     <button class="btn" data-act="close">Done</button></div>`;
 }
 $('#session').addEventListener('click', e => {
@@ -312,10 +444,47 @@ $('#session').addEventListener('click', e => {
 });
 
 /* ---------- session launchers ---------- */
-function runDaily() { startSession('Daily mix', buildQuestions(dailyMixCards(), { match: true })); }
-function runReview() {
+async function waitTrivia() {
+  if (triviaLoaded()) return;
+  toast('Loading trivia…');
+  await Promise.race([loadTrivia(), new Promise(r => setTimeout(r, 8000))]);
+}
+async function runDaily() {
+  await waitTrivia(); // due trivia cards count in the mix too
+  startSession('Daily mix', buildQuestions(dailyMixCards(), { match: true }));
+}
+async function runReview() {
+  await waitTrivia();
   const due = shuffle(allCards().filter(c => isDue(c.id))).slice(0, 20);
   startSession('Review', buildQuestions(due, { match: due.length >= 10 }));
+}
+
+/* Trivia round: due trivia first (up to half), then new questions spread evenly across the chosen categories. */
+function triviaPool() {
+  const s = state.settings;
+  const decks = DECKS.filter(d => d.trivia && (!s.triviaDecks.length || s.triviaDecks.includes(d.id)));
+  return decks.length ? decks : DECKS.filter(d => d.trivia);
+}
+function triviaRoundCards(decks, n) {
+  const cards = decks.flatMap(d => d.cards);
+  const out = [];
+  const add = arr => { for (const c of arr) { if (out.length >= n) break; if (!out.includes(c)) out.push(c); } };
+  add(shuffle(cards.filter(c => isDue(c.id))).slice(0, Math.ceil(n / 2)));
+  const fresh = shuffle(decks).map(d => shuffle(d.cards.filter(c => isNew(c.id))));
+  const rr = [];
+  for (let i = 0; rr.length < n * 2 && fresh.some(f => f.length > i); i++) for (const f of shuffle(fresh)) if (f[i]) rr.push(f[i]);
+  add(rr);
+  add(shuffle(cards.filter(c => !isMastered(c.id))));
+  add(shuffle(cards));
+  return shuffle(out);
+}
+async function runTrivia(opts = {}) {
+  await waitTrivia();
+  if (!triviaLoaded()) return toast('Trivia didn’t load. Check your connection and try again.');
+  const decks = opts.deck ? DECKS.filter(d => d.id === opts.deck) : opts.topic ? DECKS.filter(d => d.trivia && d.topic === opts.topic) : triviaPool();
+  const n = state.settings.triviaSize;
+  const title = opts.deck ? decks[0].name : opts.topic ? TOPICS.find(t => t.id === opts.topic).name : 'Trivia';
+  startSession(title, buildQuestions(triviaRoundCards(decks, n), { match: n >= 15 }));
 }
 function runDeck(deckId, mode) {
   const d = deckById(deckId); if (!d) return;
@@ -326,7 +495,7 @@ function runDeck(deckId, mode) {
   }
   if (mode === 'match') {
     if (d.cards.length < 4) return toast('Need at least 4 words to match');
-    const cards = pickForDeck(d.cards, 10);
+    const cards = d.trivia ? uniqueTerms(pickForDeck(d.cards, 14)).slice(0, 10) : pickForDeck(d.cards, 10);
     const rounds = [];
     for (let i = 0; i + 4 <= cards.length; i += 5) rounds.push({ type: 'match', cards: cards.slice(i, i + 5) });
     return startSession(name, rounds);
@@ -335,6 +504,7 @@ function runDeck(deckId, mode) {
     const cards = pickForDeck(d.cards.filter(hasBlank), 10);
     return startSession(name, buildQuestions(cards, { type: 'blank' }));
   }
+  if (d.trivia) return runTrivia({ deck: d.id });
   startSession(name, buildQuestions(pickForDeck(d.cards, 10)));
 }
 
@@ -376,12 +546,63 @@ function viewToday() {
       <div class="spread"><div><h2>Review due</h2><div class="muted small">${due ? `${due} card${due === 1 ? '' : 's'} ready to review` : 'Nothing due right now'}</div></div>
       <button class="btn small ${due ? '' : 'alt'}" data-run="review" ${due ? '' : 'disabled'}>Review</button></div>
     </div>
+    ${triviaCardHtml()}
     ${w ? `<div class="card"><div class="qtype">Word of the day</div><h2>${esc(w.term)}</h2>
       <div class="def">${esc(w.def)}${w.ex ? `<div class="ex">${esc(w.ex)}</div>` : ''}</div>${w.hook ? `<div class="small">💡 ${esc(w.hook)}</div>` : ''}
       <div class="row" style="margin-top:8px">${statusTag(w.id)}</div></div>` : ''}
     <div class="card"><h2>Look something up</h2><div class="row"><input id="quickq" placeholder="A word or phrase" enterkeyhint="search"><button class="btn small" data-go="lookup">Go</button></div></div>`;
   const q = $('#quickq');
   q.addEventListener('keydown', e => { if (e.key === 'Enter') goLookup(q.value); });
+}
+function triviaCardHtml() {
+  if (!triviaLoaded()) return `<div class="card"><h2>Trivia</h2><div class="muted small">Loading questions…</div></div>`;
+  const s = state.settings;
+  const st = deckStats(TRIVIA);
+  const decks = DECKS.filter(d => d.trivia);
+  const picked = s.triviaDecks.length ? `${s.triviaDecks.length} of ${decks.length} categories` : `All ${decks.length} categories`;
+  return `<div class="card">
+    <div class="spread"><div><h2>Trivia</h2><div class="muted small">${TRIVIA.length.toLocaleString()} questions · ${st.seen.toLocaleString()} answered · ${st.mastered.toLocaleString()} mastered</div></div></div>
+    <button class="btn" style="margin-top:12px" data-run="trivia">Play ${s.triviaSize} random questions</button>
+    <div class="spread" style="margin-top:10px"><span class="small muted">${esc(picked)}</span><button class="btn small alt" data-go="pickcats">Choose categories</button></div>
+    <div class="seg" style="margin-top:10px">${TOPICS.filter(t => t.trivia).map(t => `<button data-ttopic="${t.id}">${esc(t.name)}</button>`).join('')}</div>
+  </div>`;
+}
+function openCategorySheet() {
+  const sheet = $('#sheet');
+  const s = state.settings;
+  let sel = new Set(s.triviaDecks.length ? s.triviaDecks : DECKS.filter(d => d.trivia).map(d => d.id));
+  const draw = () => {
+    sheet.innerHTML = `<div class="panel">
+      <div class="spread"><h2 style="margin:0">Trivia categories</h2><button class="x btn small alt" data-close>✕</button></div>
+      <p class="small muted">Random rounds pull from the categories you tick.</p>
+      <div class="row"><button class="btn small alt" data-all="1">All</button><button class="btn small alt" data-all="0">None</button></div>
+      ${TOPICS.filter(t => t.trivia).map(t => {
+        const ds = DECKS.filter(d => d.trivia && d.topic === t.id);
+        const on = ds.every(d => sel.has(d.id));
+        return `<div class="pick-topic"><div class="pick-row" style="border-top:0"><strong>${esc(t.name)}</strong><input type="checkbox" data-pt="${t.id}" ${on ? 'checked' : ''}></div>
+          ${ds.map(d => `<label class="pick-row"><span>${esc(d.name)} <span class="small muted">${d.cards.length}</span></span><input type="checkbox" data-pd="${d.id}" ${sel.has(d.id) ? 'checked' : ''}></label>`).join('')}</div>`;
+      }).join('')}
+      <div class="btns two" style="margin-top:16px"><button class="btn alt" data-close>Cancel</button><button class="btn" data-ok>Save</button></div>
+    </div>`;
+  };
+  draw();
+  sheet.classList.remove('hidden');
+  sheet.onclick = e => {
+    if (e.target === sheet || e.target.closest('[data-close]')) { sheet.classList.add('hidden'); return; }
+    const all = e.target.closest('[data-all]');
+    if (all) { sel = new Set(all.dataset.all === '1' ? DECKS.filter(d => d.trivia).map(d => d.id) : []); draw(); return; }
+    if (e.target.closest('[data-ok]')) {
+      const total = DECKS.filter(d => d.trivia).length;
+      if (!sel.size) { toast('Pick at least one category'); return; }
+      s.triviaDecks = sel.size === total ? [] : [...sel]; save();
+      sheet.classList.add('hidden'); render(); return;
+    }
+  };
+  sheet.onchange = e => {
+    const t = e.target;
+    if (t.dataset.pt) { for (const d of DECKS.filter(d => d.trivia && d.topic === t.dataset.pt)) t.checked ? sel.add(d.id) : sel.delete(d.id); draw(); }
+    else if (t.dataset.pd) { t.checked ? sel.add(t.dataset.pd) : sel.delete(t.dataset.pd); draw(); }
+  };
 }
 function goLookup(q) { tab = 'lookup'; render(); if (q && q.trim()) { $('#lq').value = q.trim(); doLookup(q.trim()); } }
 
@@ -477,10 +698,15 @@ async function doLookup(raw) {
 }
 $('#view').addEventListener('click', e => {
   const b = e.target.closest('button, [data-run], [data-go], [data-deck]'); if (!b) return;
+  if (b.dataset.tplay) e.preventDefault(); // play button inside a collapsible header
   if (b.dataset.audio) { try { new Audio(b.dataset.audio).play(); } catch { } return; }
   if (b.dataset.save !== undefined) { const p = pending[b.dataset.save]; if (p) openSaveSheet(p); return; }
   if (b.dataset.run === 'daily') return runDaily();
   if (b.dataset.run === 'review') return runReview();
+  if (b.dataset.run === 'trivia') return runTrivia();
+  if (b.dataset.ttopic) return runTrivia({ topic: b.dataset.ttopic });
+  if (b.dataset.tplay) return runTrivia({ topic: b.dataset.tplay });
+  if (b.dataset.go === 'pickcats') return openCategorySheet();
   if (b.dataset.deck) return runDeck(b.dataset.deck, b.dataset.mode);
   if (b.dataset.go === 'lookup') return goLookup($('#quickq')?.value || '');
   if (b.dataset.go === 'backup') { tab = 'progress'; render(); setTimeout(() => $('#backupCard')?.scrollIntoView({ behavior: 'smooth' }), 50); return; }
@@ -536,28 +762,40 @@ function progressBar(st) {
   const m = st.total ? (st.mastered / st.total) * 100 : 0, s = st.total ? ((st.seen - st.mastered) / st.total) * 100 : 0;
   return `<div class="bar"><span class="m" style="width:${m}%"></span><span class="s" style="width:${s}%"></span></div>`;
 }
+function deckRow(d) {
+  const st = deckStats(d.cards);
+  const blanks = !d.trivia && d.cards.some(hasBlank);
+  return `<div class="deck"><div class="spread"><div class="name">${esc(d.name)}</div><div class="small muted">${st.total} cards</div></div>
+    ${d.blurb ? `<div class="small muted">${esc(d.blurb)}</div>` : ''}
+    ${progressBar(st)}
+    <div class="small muted" style="margin-top:4px">${st.seen} started · ${st.mastered} mastered${st.due ? ` · <span style="color:var(--accent-2)">${st.due} due</span>` : ''}</div>
+    <div class="btns" style="grid-template-columns:repeat(${blanks ? 4 : 3},1fr)">
+      <button class="btn small alt" data-deck="${d.id}" data-mode="learn">Learn</button>
+      <button class="btn small" data-deck="${d.id}" data-mode="quiz">Quiz</button>
+      <button class="btn small alt" data-deck="${d.id}" data-mode="match">Match</button>
+      ${blanks ? `<button class="btn small alt" data-deck="${d.id}" data-mode="blank">Blanks</button>` : ''}
+    </div></div>`;
+}
+const openGroups = new Set();
 function viewTopics() {
   let html = '';
-  for (const t of TOPICS) {
-    html += `<div class="topic-head">${esc(t.name)}</div><div class="card">`;
-    for (const d of DECKS.filter(x => x.topic === t.id)) {
-      const st = deckStats(d.cards);
-      const blanks = d.cards.some(hasBlank);
-      html += `<div class="deck"><div class="spread"><div class="name">${esc(d.name)}</div><div class="small muted">${st.total} cards</div></div>
-        ${d.blurb ? `<div class="small muted">${esc(d.blurb)}</div>` : ''}
-        ${progressBar(st)}
-        <div class="small muted" style="margin-top:4px">${st.seen} started · ${st.mastered} mastered${st.due ? ` · <span style="color:var(--accent-2)">${st.due} due</span>` : ''}</div>
-        <div class="btns ${blanks ? '' : ''}" style="grid-template-columns:repeat(${blanks ? 4 : 3},1fr)">
-          <button class="btn small alt" data-deck="${d.id}" data-mode="learn">Learn</button>
-          <button class="btn small" data-deck="${d.id}" data-mode="quiz">Quiz</button>
-          <button class="btn small alt" data-deck="${d.id}" data-mode="match">Match</button>
-          ${blanks ? `<button class="btn small alt" data-deck="${d.id}" data-mode="blank">Blanks</button>` : ''}
-        </div></div>`;
-    }
-    html += `</div>`;
+  for (const t of TOPICS.filter(t => !t.trivia)) {
+    html += `<div class="topic-head">${esc(t.name)}</div><div class="card">${DECKS.filter(x => x.topic === t.id).map(deckRow).join('')}</div>`;
   }
-  html += `<p class="small muted">Learn shows flashcards. Quiz mixes meaning, term and fill-in-the-blank questions. Codes and standards cards cover what each code is for, not the code text itself, so check the current edition your job uses.</p>`;
+  html += `<div class="topic-head">General knowledge & trivia</div>`;
+  if (!triviaLoaded()) html += `<div class="card muted">Loading trivia…</div>`;
+  else for (const t of TOPICS.filter(t => t.trivia)) {
+    const ds = DECKS.filter(x => x.topic === t.id);
+    const st = deckStats(ds.flatMap(d => d.cards));
+    html += `<details class="tgroup" data-group="${t.id}" ${openGroups.has(t.id) ? 'open' : ''}><summary><div class="card">
+      <div class="spread"><div><div class="name"><span class="caret">▸</span> ${esc(t.name)}</div>
+        <div class="small muted">${ds.length} categories · ${st.total.toLocaleString()} questions · ${st.mastered} mastered</div></div>
+        <button class="btn small" data-tplay="${t.id}">Play</button></div>${progressBar(st)}</div></summary>
+      <div class="card">${ds.map(deckRow).join('')}</div></details>`;
+  }
+  html += `<p class="small muted">Learn shows flashcards. Quiz mixes question types. Trivia rounds bring back questions you missed until they stick. Codes and standards cards cover what each code is for, not the code text itself, so check the current edition your job uses.</p>`;
   $('#view').innerHTML = html;
+  document.querySelectorAll('details.tgroup').forEach(el => el.addEventListener('toggle', () => { el.open ? openGroups.add(el.dataset.group) : openGroups.delete(el.dataset.group); }));
 }
 
 /* ----- My words ----- */
@@ -617,6 +855,7 @@ function viewProgress() {
     <div class="card"><h2>Settings</h2>
       <div class="toggle"><span>Daily mix size</span><div class="seg" id="mixsize">${[5, 10, 15, 20].map(n => `<button data-n="${n}" class="${s.mixSize === n ? 'on' : ''}">${n}</button>`).join('')}</div></div>
       <div class="toggle" style="display:block"><div>Topics in the daily mix</div><div class="seg" id="mixtopics" style="margin-top:8px">${TOPICS.map(t => `<button data-t="${t.id}" class="${s.mixTopics.includes(t.id) ? 'on' : ''}">${esc(t.name)}</button>`).join('')}</div></div>
+      <div class="toggle"><span>Trivia round size</span><div class="seg" id="trivsize">${[10, 20, 30].map(n => `<button data-n="${n}" class="${s.triviaSize === n ? 'on' : ''}">${n}</button>`).join('')}</div></div>
       <label class="toggle"><span>Type the answer on fill-in-the-blank<br><span class="small muted">Harder, and better for remembering spelling</span></span><input type="checkbox" id="typeblanks" ${s.typeBlanks ? 'checked' : ''}></label>
     </div>
     <div class="card" id="backupCard"><h2>Backup</h2>
@@ -633,6 +872,7 @@ function viewProgress() {
     save(); render();
   };
   $('#typeblanks').onchange = e => { s.typeBlanks = e.target.checked; save(); };
+  $('#trivsize').onclick = e => { const b = e.target.closest('[data-n]'); if (!b) return; s.triviaSize = Number(b.dataset.n); save(); render(); };
   $('#exportbtn').onclick = exportBackup;
   $('#importbtn').onclick = () => $('#importfile').click();
   $('#importfile').onchange = e => importBackup(e.target.files[0]);
@@ -672,4 +912,5 @@ function importBackup(file) {
 
 /* ---------- start ---------- */
 render();
+setTimeout(loadTrivia, 0);
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => { });
